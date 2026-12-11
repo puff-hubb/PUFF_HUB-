@@ -1,619 +1,320 @@
---[[
-    sae_steal_v3.luau — Grab-and-claim flow for Steal An Egg
-    Target: Roblox / Luau. Executor required (hookmetamethod, newcclosure,
-    getrawmetatable). Optional: fireproximityprompt, firetouchinterest.
+--!strict
+-- Luau module: Egg sequence controller with toggleable UI and always-on background loop
 
-    Flow (per cycle):
-      1. pick rarest non-event egg within max_distance
-      2. save CFrame, TP to egg
-      3. fire grab: every call shape of the steal remote + egg prompt + touch
-      4. wait grab_settle, confirm egg is gone/attached
-      5. if not grabbed, retry up to grab_retries times
-      6. TP to claim zone
-      7. fire claim: steal remote again + claim remote + base prompt + touch
-      8. wait claim_settle, confirm claim
-      9. restore saved CFrame, cooldown, repeat
-
-    Diagnostics: the status line shows grab_remote, claim_remote, claim_zone,
-    phase, grabs and claims this session, and kicks blocked. If phase stays
-    "grabbing" → grab is failing. If it reaches "claiming" but claims=0 →
-    claim is failing. If phase stays "idle" → toggle is off or no eggs pass
-    the filter. That's your answer to why it isn't working.
---]]
-
-local Players           = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local UserInputService  = game:GetService("UserInputService")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
 
--- =====================================================================
--- CONFIG
--- =====================================================================
+-- Build-dependent config: verify instance names and attribute keys against the live game hierarchy
 local Config = {
-    -- Timing (seconds). grab_settle is the minimum wait for the server to
-    -- register the grab before we check; claim_settle likewise for claim.
-    grab_retries   = 2,
-    grab_settle    = 0.08,
-    claim_settle   = 0.12,
-    cycle_cooldown = 0.05,
-    fire_burst     = 1,       -- per-shape fires; raise to 2 if the game drops fast calls
-
-    -- Geometry
-    max_distance   = 10000,
-    tp_offset      = Vector3.new(0, 3, 0),
-    claim_offset   = Vector3.new(0, 3, 0),
-
-    -- Names
-    grab_remote_hint  = "steal",   -- substring fallback if exact name below fails
-    grab_remote_name  = "RequestEggSteal",
-    claim_remote_hint = "claim",
-    egg_folders       = { "Eggs" },
-
-    -- Rarity priority (highest first)
-    rarity_priority = {
-        "Divine", "Eternal", "Secret", "Mythic", "Legendary",
-        "Epic", "Rare", "Uncommon", "Common",
-    },
-
-    -- Event-egg exclusion (always on)
-    event_name_markers = {
-        "event", "rift", "dragon", "halloween", "turkey", "sakura",
-        "aurora", "void", "hallow", "xmas", "christmas", "valentine",
-        "easter", "summer", "winter", "limited", "exclusive",
-    },
-    event_attribute_names = {
-        "IsEvent", "Event", "EventEgg", "IsEventEgg", "Limited", "Exclusive",
-    },
-
-    ui_key      = Enum.KeyCode.RightShift,
-    block_kicks = true,
+    EggContainerPath = { "Workspace", "Eggs" }, -- UNKNOWN: confirm exact folder/model path in live Explorer
+    ClaimTargetPath = { "Workspace", "ClaimZone" }, -- UNKNOWN: confirm claim part/position or remote
+    StealableAttribute = "Stealable", -- UNKNOWN: confirm attribute name (e.g., "Stealable" / "IsEvent")
+    EventAttribute = "IsEvent",
+    RarityAttribute = "RarityWeight", -- UNKNOWN: confirm numeric rarity attribute or lookup table
+    RarityOrder = {
+        Common = 1,
+        Uncommon = 2,
+        Rare = 3,
+        Epic = 4,
+        Legendary = 5,
+        Mythic = 6,
+        Secret = 7,
+    } :: { [string]: number },
+    ToggleKey = Enum.KeyCode.RightShift,
+    StepDelay = 0.08,
+    AutoStealEnabledByDefault = true,
+    BackgroundGuardsEnabled = true,
 }
 
--- =====================================================================
--- STATE
--- =====================================================================
+type EggEntry = {
+    Instance: Instance,
+    Part: BasePart,
+    Score: number,
+}
+
 local State = {
-    running      = false,
-    phase        = "idle",   -- idle | grabbing | carrying | claiming
-    last_cycle   = 0,
-    saved_cframe = nil,
-    kill_blocked = 0,
-    grabs        = 0,
-    claims       = 0,
-    grab_remote  = nil,
-    claim_remote = nil,
-    claim_part   = nil,
-    egg_folders  = {},
-    last_target  = "—",
-    last_error   = "",
+    AutoSteal = Config.AutoStealEnabledByDefault,
+    Busy = false,
+    UiVisible = true,
 }
 
--- =====================================================================
--- RESOLVERS
--- =====================================================================
-local function resolve_grab_remote()
-    local ok, result = pcall(function()
-        local rs = ReplicatedStorage
-        local exact = rs:FindFirstChild(Config.grab_remote_name)
-        if exact and exact:IsA("RemoteEvent") then return exact end
-        local hint = string.lower(Config.grab_remote_hint)
-        for _, d in ipairs(rs:GetDescendants()) do
-            if d:IsA("RemoteEvent") and string.find(string.lower(d.Name), hint, 1, true) then
-                return d
-            end
+local function resolvePath(root: Instance, pathList: { string }): Instance?
+    local current: Instance? = root
+    for _, segment in ipairs(pathList) do
+        if not current then
+            return nil
         end
-        -- last resort: any RemoteEvent whose name mentions egg
-        for _, d in ipairs(rs:GetDescendants()) do
-            if d:IsA("RemoteEvent") and string.find(string.lower(d.Name), "egg", 1, true) then
-                return d
-            end
-        end
-        return nil
-    end)
-    return ok and result or nil
-end
-
-local function resolve_claim_remote()
-    local ok, result = pcall(function()
-        local hint = string.lower(Config.claim_remote_hint)
-        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-            if d:IsA("RemoteEvent") and string.find(string.lower(d.Name), hint, 1, true) then
-                return d
-            end
-        end
-        return nil
-    end)
-    return ok and result or nil
-end
-
-local function resolve_claim_zone()
-    local ok, result = pcall(function()
-        local lp = LocalPlayer
-        local pn = string.lower(lp.Name)
-        local tn = lp.Team and string.lower(lp.Team.Name) or nil
-
-        -- 1) Player-named base/claim part
-        for _, d in ipairs(workspace:GetDescendants()) do
-            if d:IsA("BasePart") then
-                local n = string.lower(d.Name)
-                if string.find(n, pn, 1, true) and (
-                    string.find(n, "base", 1, true) or
-                    string.find(n, "plot", 1, true) or
-                    string.find(n, "claim", 1, true) or
-                    string.find(n, "nest", 1, true) or
-                    string.find(n, "home", 1, true)) then
-                    return d
-                end
-            end
-        end
-        -- 2) Team base
-        if tn then
-            for _, d in ipairs(workspace:GetDescendants()) do
-                if d:IsA("BasePart") then
-                    local n = string.lower(d.Name)
-                    if string.find(n, tn, 1, true) and (
-                        string.find(n, "base", 1, true) or
-                        string.find(n, "plot", 1, true) or
-                        string.find(n, "claim", 1, true)) then
-                        return d
-                    end
-                end
-            end
-        end
-        -- 3) Any claim part
-        for _, d in ipairs(workspace:GetDescendants()) do
-            if d:IsA("BasePart") and string.find(string.lower(d.Name), "claim", 1, true) then
-                return d
-            end
-        end
-        -- 4) SpawnLocation
-        for _, d in ipairs(workspace:GetDescendants()) do
-            if d:IsA("SpawnLocation") then return d end
-        end
-        return nil
-    end)
-    return ok and result or nil
-end
-
-local function resolve_egg_folders()
-    local ok, result = pcall(function()
-        local out = {}
-        for _, name in ipairs(Config.egg_folders) do
-            local f = workspace:FindFirstChild(name)
-            if f then table.insert(out, f) end
-        end
-        if #out == 0 then
-            for _, d in ipairs(workspace:GetChildren()) do
-                if (d:IsA("Folder") or d:IsA("Model"))
-                    and string.find(string.lower(d.Name), "egg", 1, true) then
-                    table.insert(out, d)
-                end
-            end
-        end
-        return out
-    end)
-    return ok and result or {}
-end
-
-State.grab_remote  = resolve_grab_remote()
-State.claim_remote = resolve_claim_remote()
-State.claim_part   = resolve_claim_zone()
-State.egg_folders  = resolve_egg_folders()
-
--- Periodic re-resolve in case the game reconstructs containers between rounds
-task.spawn(function()
-    while true do
-        task.wait(3)
-        if not State.grab_remote or not State.grab_remote.Parent then
-            State.grab_remote = resolve_grab_remote()
-        end
-        if not State.claim_part or not State.claim_part.Parent then
-            State.claim_part = resolve_claim_zone()
-        end
-        if #State.egg_folders == 0 or not State.egg_folders[1] or not State.egg_folders[1].Parent then
-            State.egg_folders = resolve_egg_folders()
-        end
+        current = current:FindFirstChild(segment)
     end
-end)
+    return current
+end
 
--- =====================================================================
--- EGG HELPERS
--- =====================================================================
-local function egg_position(egg)
-    if not egg or not egg.Parent then return nil end
-    if egg:IsA("Model") then
-        local ok, pivot = pcall(function() return egg:GetPivot().Position end)
-        return ok and pivot or nil
-    elseif egg:IsA("BasePart") then
-        return egg.Position
+local function getCharacterRoot(): BasePart?
+    local character = LocalPlayer.Character
+    if not character then
+        return nil
+    end
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    if hrp and hrp:IsA("BasePart") then
+        return hrp
     end
     return nil
 end
 
-local function egg_rarity(egg)
-    local r = egg:GetAttribute("Rarity")
-    if typeof(r) == "string" then return r end
-    local rv = egg:FindFirstChild("Rarity")
-    if rv and rv:IsA("StringValue") then return rv.Value end
-    return "Common"
-end
-
-local function is_event_egg(egg)
-    for _, attr in ipairs(Config.event_attribute_names) do
-        local v = egg:GetAttribute(attr)
-        if v == true or (typeof(v) == "string" and v ~= "" and v ~= "None") then return true end
+local function isValidStealableEgg(inst: Instance): BasePart?
+    if inst:GetAttribute(Config.EventAttribute) == true then
+        return nil
     end
-    local name = string.lower(egg.Name)
-    for _, marker in ipairs(Config.event_name_markers) do
-        if string.find(name, marker, 1, true) then return true end
+    if inst:GetAttribute(Config.StealableAttribute) == false then
+        return nil
     end
-    return false
-end
+    local nameLower = string.lower(inst.Name)
+    if string.find(nameLower, "event", 1, true) then
+        return nil
+    end
 
-local function collect_eggs()
-    local out = {}
-    for _, folder in ipairs(State.egg_folders) do
-        if folder and folder.Parent then
-            for _, child in ipairs(folder:GetChildren()) do
-                if egg_position(child) then table.insert(out, child) end
-            end
+    if inst:IsA("BasePart") then
+        return inst
+    end
+    if inst:IsA("Model") then
+        if inst.PrimaryPart and inst.PrimaryPart:IsA("BasePart") then
+            return inst.PrimaryPart
+        end
+        local candidate = inst:FindFirstChildWhichIsA("BasePart", true)
+        if candidate then
+            return candidate
         end
     end
-    return out
+    return nil
 end
 
-local function pick_egg(root)
-    if not root then return nil end
-    local best
-    for _, egg in ipairs(collect_eggs()) do
-        if not is_event_egg(egg) then
-            local pos = egg_position(egg)
-            if pos then
-                local d = (root.Position - pos).Magnitude
-                if d <= Config.max_distance then
-                    local rarity = egg_rarity(egg)
-                    local rank = #Config.rarity_priority + 1
-                    for i, r in ipairs(Config.rarity_priority) do
-                        if rarity == r then rank = i; break end
-                    end
-                    if not best or rank < best.rank or (rank == best.rank and d < best.dist) then
-                        best = { egg = egg, pos = pos, dist = d, rarity = rarity, rank = rank }
-                    end
-                end
+local function getEggScore(inst: Instance): number
+    local numericAttr = inst:GetAttribute(Config.RarityAttribute)
+    if typeof(numericAttr) == "number" and numericAttr == numericAttr then
+        return numericAttr
+    end
+    local rarityStr = inst:GetAttribute("Rarity")
+    if typeof(rarityStr) == "string" and Config.RarityOrder[rarityStr] then
+        return Config.RarityOrder[rarityStr]
+    end
+    return 1
+end
+
+local function findRarestStealableEgg(): EggEntry?
+    local container = resolvePath(game, Config.EggContainerPath)
+    if not container then
+        return nil
+    end
+
+    local best: EggEntry? = nil
+    for _, child in ipairs(container:GetChildren()) do
+        local part = isValidStealableEgg(child)
+        if part then
+            local score = getEggScore(child)
+            if not best or score > best.Score then
+                best = {
+                    Instance = child,
+                    Part = part,
+                    Score = score,
+                }
             end
         end
     end
     return best
 end
 
--- =====================================================================
--- GRAB / CLAIM
--- =====================================================================
-local fire_prompt = (typeof(fireproximityprompt) == "function") and fireproximityprompt or nil
-local fire_touch  = (typeof(firetouchinterest)   == "function") and firetouchinterest   or nil
-
-local function fire_remote_all_shapes(remote, egg)
-    if not remote then return end
-    for _ = 1, Config.fire_burst do
-        pcall(function() remote:FireServer(egg) end)                 -- egg model
-        local part = egg:IsA("BasePart") and egg
-            or egg.PrimaryPart or egg:FindFirstChildWhichIsA("BasePart")
-        if part and part ~= egg then
-            pcall(function() remote:FireServer(part) end)            -- egg primary part
-        end
-        pcall(function() remote:FireServer(egg.Name) end)            -- egg name string
-        pcall(function() remote:FireServer() end)                    -- no args
+local function getClaimCFrame(): CFrame?
+    local claimObj = resolvePath(game, Config.ClaimTargetPath)
+    if not claimObj then
+        return nil
     end
+    if claimObj:IsA("BasePart") then
+        return claimObj.CFrame + Vector3.new(0, claimObj.Size.Y * 0.5 + 3, 0)
+    end
+    if claimObj:IsA("Model") and claimObj.PrimaryPart then
+        return claimObj.PrimaryPart.CFrame + Vector3.new(0, claimObj.PrimaryPart.Size.Y * 0.5 + 3, 0)
+    end
+    return nil
 end
 
-local function grab_attempt(egg, root)
-    -- Remote (steal remote, all call shapes)
-    fire_remote_all_shapes(State.grab_remote, egg)
-    -- ProximityPrompt on egg (grab is often prompt-based)
-    local prompt = egg:FindFirstChildWhichIsA("ProximityPrompt", true)
-    if prompt and fire_prompt then pcall(fire_prompt, prompt) end
-    -- Touch
-    if fire_touch and root then
-        local part = egg:IsA("BasePart") and egg
-            or egg:FindFirstChildWhichIsA("BasePart", true)
-        if part then
+local function fireGrabTriggers(eggInstance: Instance, hrp: BasePart)
+    for _, desc in ipairs(eggInstance:GetDescendants()) do
+        if desc:IsA("ProximityPrompt") then
             pcall(function()
-                fire_touch(part, root, 0)
+                fireproximityprompt(desc)
+            end)
+        elseif desc:IsA("ClickDetector") then
+            pcall(function()
+                fireclickdetector(desc)
+            end)
+        elseif desc:IsA("TouchTransmitter") and desc.Parent and desc.Parent:IsA("BasePart") then
+            pcall(function()
+                firetouchinterest(hrp, desc.Parent, 0)
                 task.wait()
-                fire_touch(part, root, 1)
+                firetouchinterest(hrp, desc.Parent, 1)
             end)
         end
     end
 end
 
-local function grabbed(egg)
-    if not egg then return false end
-    if not egg.Parent then return true end                            -- removed from world
-    local char = LocalPlayer.Character
-    if char and egg:IsDescendantOf(char) then return true end         -- parented to char
-    for _, a in ipairs({ "Carrying", "CarriedEgg", "HeldEgg", "CurrentEgg", "CarryingEgg" }) do
-        local v = LocalPlayer:GetAttribute(a)
-        if v and (v == egg or v == egg.Name) then return true end
+local function runStealCycle()
+    if State.Busy or not State.AutoSteal then
+        return
     end
-    return false
-end
+    State.Busy = true
 
-local function claim_attempt(root)
-    if not State.claim_part or not State.claim_part.Parent then return end
-    -- 1) claim remote if it exists
-    if State.claim_remote then
-        for _ = 1, Config.fire_burst do
-            pcall(function() State.claim_remote:FireServer() end)
-            pcall(function() State.claim_remote:FireServer(State.claim_part) end)
+    local hrp = getCharacterRoot()
+    local returnCFrame = hrp and hrp.CFrame or nil
+    local target = findRarestStealableEgg()
+    local claimCFrame = getClaimCFrame() or returnCFrame
+
+    if hrp and target and returnCFrame then
+        -- Step 1: Teleport to target rarest stealable egg
+        hrp.CFrame = target.Part.CFrame + Vector3.new(0, 2.5, 0)
+        task.wait(Config.StepDelay)
+
+        -- Step 2: Grab egg via available prompt/click/touch triggers
+        fireGrabTriggers(target.Instance, hrp)
+        task.wait(Config.StepDelay)
+
+        -- Step 3: Teleport back to claim / origin
+        local updatedHrp = getCharacterRoot()
+        if updatedHrp and claimCFrame then
+            updatedHrp.CFrame = claimCFrame
         end
     end
-    -- 2) steal remote again — many builds use the same remote and decide
-    --    grab-vs-claim based on whether you're carrying and where you are
-    if State.grab_remote then
-        pcall(function() State.grab_remote:FireServer() end)
-    end
-    -- 3) ProximityPrompt on claim pad
-    local prompt = State.claim_part:FindFirstChildWhichIsA("ProximityPrompt", true)
-    if prompt and fire_prompt then pcall(fire_prompt, prompt) end
-    -- 4) Touch the claim pad
-    if fire_touch and root then
-        pcall(function()
-            fire_touch(State.claim_part, root, 0)
-            task.wait()
-            fire_touch(State.claim_part, root, 1)
-        end)
-    end
+
+    State.Busy = false
 end
 
-local function claimed(egg)
-    if not egg then return true end
-    -- claimed if the carried egg is gone from the character and not in world
-    local char = LocalPlayer.Character
-    if char and egg:IsDescendantOf(char) then return false end
-    if egg.Parent then return false end
-    return true
-end
-
--- =====================================================================
--- ONE CYCLE
--- =====================================================================
-local function run_cycle()
-    if not State.running then
-        State.phase = "idle"
-        return
-    end
-    local now = tick()
-    if now - State.last_cycle < Config.cycle_cooldown then return end
-    State.last_cycle = now
-
-    local char = LocalPlayer.Character
-    local root = char and char:FindFirstChild("HumanoidRootPart")
-    if not root then State.phase = "idle"; State.last_error = "no character"; return end
-
-    local chosen = pick_egg(root)
-    if not chosen then
-        State.phase = "idle"
-        State.last_target = "— (no eligible eggs)"
-        return
-    end
-    State.last_target = chosen.egg.Name .. " [" .. chosen.rarity .. "]"
-
-    State.saved_cframe = root.CFrame
-    local egg = chosen.egg
-
-    -- Phase: grabbing
-    State.phase = "grabbing"
-    local ok_grab = false
-    for attempt = 1, Config.grab_retries + 1 do
-        if not State.running then break end
-        if not egg or not egg.Parent then ok_grab = true; break end
-
-        pcall(function() root.CFrame = CFrame.new(chosen.pos + Config.tp_offset) end)
-        task.wait(0.03)                                               -- position first, then fire
-
-        if not egg.Parent then ok_grab = true; break end
-
-        grab_attempt(egg, root)
-        task.wait(Config.grab_settle)
-
-        if grabbed(egg) then ok_grab = true; break end
-    end
-
-    if not ok_grab then
-        State.last_error = "grab failed on " .. egg.Name
-        pcall(function() root.CFrame = State.saved_cframe end)
-        State.phase = "idle"
-        return
-    end
-
-    State.grabs = State.grabs + 1
-
-    -- Phase: carrying → claiming
-    State.phase = "carrying"
-    if not State.claim_part or not State.claim_part.Parent then
-        State.last_error = "no claim zone resolved"
-        pcall(function() root.CFrame = State.saved_cframe end)
-        State.phase = "idle"
-        return
-    end
-
-    State.phase = "claiming"
-    pcall(function() root.CFrame = CFrame.new(State.claim_part.Position + Config.claim_offset) end)
-    task.wait(0.04)                                                   -- let server see position
-
-    claim_attempt(root)
-    task.wait(Config.claim_settle)
-
-    if claimed(egg) then
-        State.claims = State.claims + 1
-        State.last_error = ""
-    else
-        State.last_error = "claim failed (still carrying)"
-    end
-
-    pcall(function() root.CFrame = State.saved_cframe end)
-    State.phase = "idle"
-end
-
--- =====================================================================
--- BACKGROUND LOOP
--- =====================================================================
+-- Background guard loop outside UI state (always active while Config.BackgroundGuardsEnabled is true)
 task.spawn(function()
     while true do
-        local ok, err = pcall(run_cycle)
-        if not ok then
-            State.last_error = tostring(err)
-            State.phase = "idle"
+        if Config.BackgroundGuardsEnabled then
+            local hrp = getCharacterRoot()
+            if hrp and hrp.Anchored then
+                hrp.Anchored = false
+            end
         end
-        task.wait(0.01)
+        task.wait(0.25)
     end
 end)
 
--- =====================================================================
--- KICK BLOCKER (best effort, client-side only)
--- =====================================================================
-if Config.block_kicks then
+-- Main auto-steal loop independent of UI visibility
+task.spawn(function()
+    while true do
+        if State.AutoSteal then
+            runStealCycle()
+        end
+        RunService.Heartbeat:Wait()
+    end
+end)
+
+-- Minimal UI: only Auto Steal toggle and open/close visibility control
+local function buildMinimalUi()
+    local parentGui: Instance = LocalPlayer:WaitForChild("PlayerGui")
     pcall(function()
-        local mt   = getrawmetatable(game)
-        local old  = mt.__namecall
-        setreadonly(mt, false)
-        mt.__namecall = newcclosure(function(self, ...)
-            if getnamecallmethod() == "Kick" then
-                State.kill_blocked = State.kill_blocked + 1
-                return nil
-            end
-            return old(self, ...)
-        end)
-        setreadonly(mt, true)
+        if gethui then
+            parentGui = gethui()
+        else
+            parentGui = CoreGui
+        end
     end)
-end
 
--- =====================================================================
--- UI
--- =====================================================================
-local gui, main_frame, reopen_btn, status_label, steal_btn
+    local existing = parentGui:FindFirstChild("StickyAutoStealUi")
+    if existing then
+        existing:Destroy()
+    end
 
-local function refresh_steal_btn()
-    if not steal_btn then return end
-    steal_btn.Text = "AUTO STEAL: " .. (State.running and "ON" or "OFF")
-    steal_btn.BackgroundColor3 = State.running
-        and Color3.fromRGB(30, 140, 70)
-        or  Color3.fromRGB(38, 38, 46)
-end
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "StickyAutoStealUi"
+    screenGui.ResetOnSpawn = false
+    screenGui.Parent = parentGui
 
-do
-    gui = Instance.new("ScreenGui")
-    gui.Name = "SAE_Steal"
-    gui.ResetOnSpawn = false
-    gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+    local openChip = Instance.new("TextButton")
+    openChip.Name = "OpenChip"
+    openChip.Size = UDim2.fromOffset(110, 32)
+    openChip.Position = UDim2.fromOffset(16, 16)
+    openChip.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
+    openChip.TextColor3 = Color3.fromRGB(240, 244, 248)
+    openChip.Font = Enum.Font.GothamBold
+    openChip.TextSize = 13
+    openChip.Text = "OPEN UI"
+    openChip.Visible = not State.UiVisible
+    openChip.Parent = screenGui
 
-    main_frame = Instance.new("Frame")
-    main_frame.Size = UDim2.fromOffset(300, 260)
-    main_frame.Position = UDim2.new(0, 20, 0.5, -130)
-    main_frame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
-    main_frame.BorderSizePixel = 0
-    main_frame.Active = true
-    main_frame.Draggable = true
-    main_frame.Parent = gui
-
-    local mc = Instance.new("UICorner")
-    mc.CornerRadius = UDim.new(0, 12)
-    mc.Parent = main_frame
+    local frame = Instance.new("Frame")
+    frame.Name = "MainPanel"
+    frame.Size = UDim2.fromOffset(210, 92)
+    frame.Position = UDim2.fromOffset(16, 16)
+    frame.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+    frame.BorderSizePixel = 0
+    frame.Visible = State.UiVisible
+    frame.Parent = screenGui
 
     local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, -50, 0, 40)
-    title.Position = UDim2.fromOffset(14, 0)
+    title.Size = UDim2.new(1, -44, 0, 28)
+    title.Position = UDim2.fromOffset(10, 4)
     title.BackgroundTransparency = 1
-    title.Text = "STEAL AN EGG"
-    title.TextColor3 = Color3.new(1, 1, 1)
-    title.TextSize = 16
-    title.Font = Enum.Font.GothamBold
     title.TextXAlignment = Enum.TextXAlignment.Left
-    title.Parent = main_frame
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 13
+    title.TextColor3 = Color3.fromRGB(240, 244, 248)
+    title.Text = "EGG SEQUENCE"
+    title.Parent = frame
 
-    local close = Instance.new("TextButton")
-    close.Size = UDim2.fromOffset(28, 28)
-    close.Position = UDim2.new(1, -36, 0, 6)
-    close.BackgroundColor3 = Color3.fromRGB(180, 40, 40)
-    close.Text = "X"
-    close.TextColor3 = Color3.new(1, 1, 1)
-    close.TextSize = 14
-    close.Font = Enum.Font.GothamBold
-    close.Parent = main_frame
-    local cc = Instance.new("UICorner"); cc.CornerRadius = UDim.new(0, 6); cc.Parent = close
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.fromOffset(26, 24)
+    closeBtn.Position = UDim2.new(1, -32, 0, 6)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(45, 48, 58)
+    closeBtn.TextColor3 = Color3.fromRGB(240, 244, 248)
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.TextSize = 12
+    closeBtn.Text = "X"
+    closeBtn.Parent = frame
 
-    steal_btn = Instance.new("TextButton")
-    steal_btn.Size = UDim2.new(1, -28, 0, 56)
-    steal_btn.Position = UDim2.fromOffset(14, 46)
-    steal_btn.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
-    steal_btn.TextColor3 = Color3.new(1, 1, 1)
-    steal_btn.TextSize = 18
-    steal_btn.Font = Enum.Font.GothamBold
-    steal_btn.Text = "AUTO STEAL: OFF"
-    steal_btn.Parent = main_frame
-    local sc = Instance.new("UICorner"); sc.CornerRadius = UDim.new(0, 8); sc.Parent = steal_btn
+    local autoBtn = Instance.new("TextButton")
+    autoBtn.Size = UDim2.new(1, -20, 0, 38)
+    autoBtn.Position = UDim2.fromOffset(10, 40)
+    autoBtn.Font = Enum.Font.GothamBold
+    autoBtn.TextSize = 13
+    autoBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    autoBtn.Parent = frame
 
-    status_label = Instance.new("TextLabel")
-    status_label.Size = UDim2.new(1, -28, 0, 140)
-    status_label.Position = UDim2.fromOffset(14, 108)
-    status_label.BackgroundTransparency = 1
-    status_label.TextColor3 = Color3.fromRGB(180, 220, 180)
-    status_label.TextSize = 12
-    status_label.Font = Enum.Font.Code
-    status_label.TextXAlignment = Enum.TextXAlignment.Left
-    status_label.TextYAlignment = Enum.TextYAlignment.Top
-    status_label.Text = ""
-    status_label.Parent = main_frame
+    local function refreshVisuals()
+        frame.Visible = State.UiVisible
+        openChip.Visible = not State.UiVisible
+        autoBtn.Text = State.AutoSteal and "AUTO STEAL: ON" or "AUTO STEAL: OFF"
+        autoBtn.BackgroundColor3 = State.AutoSteal and Color3.fromRGB(34, 139, 87) or Color3.fromRGB(120, 45, 45)
+    end
 
-    reopen_btn = Instance.new("TextButton")
-    reopen_btn.Size = UDim2.fromOffset(52, 52)
-    reopen_btn.Position = UDim2.new(0, 20, 0.5, 60)
-    reopen_btn.BackgroundColor3 = Color3.fromRGB(30, 140, 70)
-    reopen_btn.Text = "SAE"
-    reopen_btn.TextColor3 = Color3.new(1, 1, 1)
-    reopen_btn.TextSize = 14
-    reopen_btn.Font = Enum.Font.GothamBold
-    reopen_btn.Visible = false
-    reopen_btn.Parent = gui
-    local rc = Instance.new("UICorner"); rc.CornerRadius = UDim.new(0, 26); rc.Parent = reopen_btn
-
-    steal_btn.Activated:Connect(function()
-        State.running = not State.running
-        refresh_steal_btn()
-    end)
-    close.Activated:Connect(function()
-        main_frame.Visible = false
-        reopen_btn.Visible = true
-    end)
-    reopen_btn.Activated:Connect(function()
-        main_frame.Visible = true
-        reopen_btn.Visible = false
+    autoBtn.MouseButton1Click:Connect(function()
+        State.AutoSteal = not State.AutoSteal
+        refreshVisuals()
     end)
 
-    task.spawn(function()
-        while gui.Parent do
-            local eggs = collect_eggs()
-            local function short(x) if not x then return "NOT FOUND" end return x.Name end
-            status_label.Text = string.format(
-                "grab:  %s\nclaim: %s\nzone:  %s\nphase: %s   eggs: %d\n" ..
-                "grabs: %d  claims: %d  kicks: %d\ntarget: %s\nerr: %s",
-                State.grab_remote and short(State.grab_remote) or "NOT FOUND",
-                State.claim_remote and short(State.claim_remote) or "—",
-                State.claim_part and short(State.claim_part) or "NOT FOUND",
-                State.phase, #eggs,
-                State.grabs, State.claims, State.kill_blocked,
-                State.last_target, State.last_error
-            )
-            task.wait(0.4)
+    closeBtn.MouseButton1Click:Connect(function()
+        State.UiVisible = false
+        refreshVisuals()
+    end)
+
+    openChip.MouseButton1Click:Connect(function()
+        State.UiVisible = true
+        refreshVisuals()
+    end)
+
+    UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if not gameProcessed and input.KeyCode == Config.ToggleKey then
+            State.UiVisible = not State.UiVisible
+            refreshVisuals()
         end
     end)
+
+    refreshVisuals()
 end
 
-UserInputService.InputBegan:Connect(function(input, gpe)
-    if gpe then return end
-    if input.KeyCode == Config.ui_key and main_frame then
-        main_frame.Visible = not main_frame.Visible
-        reopen_btn.Visible = not main_frame.Visible
-    end
-end)
+buildMinimalUi()
