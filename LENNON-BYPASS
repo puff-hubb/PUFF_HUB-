@@ -1,178 +1,193 @@
--- PUFF HUB // Standalone Luau GUI with Auto Steal, Base/Movement, and Visuals
+-- PUFF HUB // Original standalone Luau UI & utility script
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
+local VirtualUser = game:GetService("VirtualUser")
 
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
-if PlayerGui:FindFirstChild("PuffHubGui") then
-	PlayerGui.PuffHubGui:Destroy()
+if PlayerGui:FindFirstChild("PuffHubOriginal") then
+	PlayerGui.PuffHubOriginal:Destroy()
 end
 
-local Config = {
-	StealKeywords = { "steal", "grab", "collect", "take", "egg", "brainrot", "claim" },
-	StealRange = 35,
-	StealInterval = 0.25,
+local Settings = {
+	TargetKeywords = { "steal", "grab", "collect", "take", "claim", "egg", "brainrot" },
+	StealRadius = 40,
+	ScanInterval = 0.25,
+	WalkSpeedValue = 16,
+	WalkSpeedActive = false,
+	InfiniteJumpActive = false,
+	NoclipActive = false,
+	AutoStealActive = false,
+	AntiAfkActive = true,
+	EspActive = false,
+	Collapsed = false,
+	SavedBase = nil :: CFrame?,
 }
 
-local State = {
-	WalkSpeed = 16,
-	SpeedEnabled = false,
-	InfiniteJump = false,
-	Noclip = false,
-	AutoSteal = false,
-	AntiAfk = true,
-	PlayerEsp = false,
-	Minimized = false,
-	BaseCFrame = nil,
-}
+local EspObjects: { [Player]: Highlight } = {}
+local nextScanTime = 0
 
-local Highlights = {}
-local lastStealTick = 0
-
-local function getRoot()
-	local char = LocalPlayer.Character
-	return char and char:FindFirstChild("HumanoidRootPart")
+local function getRootPart(): BasePart?
+	local character = LocalPlayer.Character
+	if not character then
+		return nil
+	end
+	local hrp = character:FindFirstChild("HumanoidRootPart")
+	return if hrp and hrp:IsA("BasePart") then hrp else nil
 end
 
-local function getHumanoid()
-	local char = LocalPlayer.Character
-	return char and char:FindFirstChildOfClass("Humanoid")
+local function getHumanoid(): Humanoid?
+	local character = LocalPlayer.Character
+	return if character then character:FindFirstChildOfClass("Humanoid") else nil
 end
 
-local function applyCharacterStats()
-	local hum = getHumanoid()
-	if hum then
-		hum.WalkSpeed = State.SpeedEnabled and State.WalkSpeed or 16
+local function syncWalkSpeed()
+	local humanoid = getHumanoid()
+	if humanoid then
+		humanoid.WalkSpeed = if Settings.WalkSpeedActive then Settings.WalkSpeedValue else 16
 	end
 end
 
-local function matchesKeyword(text)
-	if type(text) ~= "string" then
+local function matchesTargetWord(value: any): boolean
+	if type(value) ~= "string" or value == "" then
 		return false
 	end
-	local lower = string.lower(text)
-	for _, kw in ipairs(Config.StealKeywords) do
-		if string.find(lower, kw, 1, true) then
+	local lowered = string.lower(value)
+	for _, keyword in ipairs(Settings.TargetKeywords) do
+		if string.find(lowered, keyword, 1, true) then
 			return true
 		end
 	end
 	return false
 end
 
-local function getPromptWorldPos(prompt)
-	local parent = prompt.Parent
-	if not parent then
+local function resolvePromptPosition(prompt: ProximityPrompt): Vector3?
+	local host = prompt.Parent
+	if not host then
 		return nil
 	end
-	if parent:IsA("BasePart") then
-		return parent.Position
+	if host:IsA("BasePart") then
+		return host.Position
 	end
-	if parent:IsA("Attachment") then
-		return parent.WorldPosition
+	if host:IsA("Attachment") then
+		return host.WorldPosition
 	end
-	if parent:IsA("Model") then
-		local primary = parent.PrimaryPart or parent:FindFirstChildWhichIsA("BasePart")
-		return primary and primary.Position or nil
+	if host:IsA("Model") then
+		local primary = host.PrimaryPart or host:FindFirstChildWhichIsA("BasePart")
+		return if primary then primary.Position else nil
 	end
 	return nil
 end
 
-local function runAutoStealStep()
-	local root = getRoot()
+local function stepAutoSteal()
+	local root = getRootPart()
 	if not root then
 		return
 	end
 
-	for _, obj in ipairs(Workspace:GetDescendants()) do
-		if obj:IsA("ProximityPrompt") and obj.Enabled then
-			local pos = getPromptWorldPos(obj)
-			local dist = pos and (root.Position - pos).Magnitude or 0
-			local labelMatch = matchesKeyword(obj.ActionText)
-				or matchesKeyword(obj.ObjectText)
-				or matchesKeyword(obj.Name)
-				or matchesKeyword(obj.Parent and obj.Parent.Name)
+	for _, descendant in ipairs(Workspace:GetDescendants()) do
+		if descendant:IsA("ProximityPrompt") and descendant.Enabled then
+			local pos = resolvePromptPosition(descendant)
+			if pos then
+				local distance = (root.Position - pos).Magnitude
+				local keywordHit = matchesTargetWord(descendant.ActionText)
+					or matchesTargetWord(descendant.ObjectText)
+					or matchesTargetWord(descendant.Name)
+					or matchesTargetWord(descendant.Parent and descendant.Parent.Name)
 
-			if (labelMatch or dist <= Config.StealRange) and dist <= Config.StealRange then
-				pcall(function()
-					fireproximityprompt(obj)
-				end)
+				if distance <= Settings.StealRadius and (keywordHit or distance <= 12) then
+					pcall(function()
+						if typeof(fireproximityprompt) == "function" then
+							fireproximityprompt(descendant)
+						end
+					end)
+				end
 			end
 		end
 	end
 end
 
-local function clearEsp()
-	for _, hl in pairs(Highlights) do
-		if hl and hl.Parent then
-			hl:Destroy()
+local function clearPlayerEsp()
+	for plr, highlight in pairs(EspObjects) do
+		if highlight and highlight.Parent then
+			highlight:Destroy()
 		end
+		EspObjects[plr] = nil
 	end
-	table.clear(Highlights)
 end
 
-local function refreshEsp()
-	clearEsp()
-	if not State.PlayerEsp then
+local function rebuildPlayerEsp()
+	clearPlayerEsp()
+	if not Settings.EspActive then
 		return
 	end
+
 	for _, plr in ipairs(Players:GetPlayers()) do
 		if plr ~= LocalPlayer and plr.Character then
-			local hl = Instance.new("Highlight")
-			hl.Name = "PuffHubEsp"
-			hl.FillColor = Color3.fromRGB(0, 210, 255)
-			hl.OutlineColor = Color3.fromRGB(255, 255, 255)
-			hl.FillTransparency = 0.65
-			hl.OutlineTransparency = 0.15
-			hl.Parent = plr.Character
-			Highlights[plr] = hl
+			local highlight = Instance.new("Highlight")
+			highlight.Name = "PuffHubHighlight"
+			highlight.FillColor = Color3.fromRGB(255, 95, 135)
+			highlight.OutlineColor = Color3.fromRGB(255, 240, 245)
+			highlight.FillTransparency = 0.6
+			highlight.OutlineTransparency = 0.1
+			highlight.Parent = plr.Character
+			EspObjects[plr] = highlight
 		end
 	end
 end
 
--- Anti-AFK
+-- Anti-AFK handler
 LocalPlayer.Idled:Connect(function()
-	if State.AntiAfk then
-		local VirtualUser = game:GetService("VirtualUser")
+	if Settings.AntiAfkActive then
 		VirtualUser:CaptureController()
-		VirtualUser:ClickButton2(Vector2.new())
+		VirtualUser:ClickButton2(Vector2.zero)
 	end
 end)
 
--- Infinite Jump
+-- Infinite Jump handler
 UserInputService.JumpRequest:Connect(function()
-	if State.InfiniteJump then
-		local hum = getHumanoid()
-		if hum then
-			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+	if Settings.InfiniteJumpActive then
+		local humanoid = getHumanoid()
+		if humanoid then
+			humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
 		end
 	end
 end)
 
--- Respawn & Player ESP listeners
-LocalPlayer.CharacterAdded:Connect(function(char)
-	char:WaitForChild("Humanoid")
+-- Respawn & ESP hooks
+LocalPlayer.CharacterAdded:Connect(function(character)
+	character:WaitForChild("Humanoid")
 	task.wait(0.15)
-	applyCharacterStats()
-	if State.PlayerEsp then
-		refreshEsp()
+	syncWalkSpeed()
+	if Settings.EspActive then
+		rebuildPlayerEsp()
 	end
 end)
 
 Players.PlayerAdded:Connect(function(plr)
 	plr.CharacterAdded:Connect(function()
-		if State.PlayerEsp then
+		if Settings.EspActive then
 			task.wait(0.2)
-			refreshEsp()
+			rebuildPlayerEsp()
 		end
 	end)
 end)
 
+Players.PlayerRemoving:Connect(function(plr)
+	local existing = EspObjects[plr]
+	if existing then
+		existing:Destroy()
+		EspObjects[plr] = nil
+	end
+end)
+
+-- Physics & loop ticks
 RunService.Stepped:Connect(function()
-	if State.Noclip and LocalPlayer.Character then
+	if Settings.NoclipActive and LocalPlayer.Character then
 		for _, part in ipairs(LocalPlayer.Character:GetDescendants()) do
 			if part:IsA("BasePart") then
 				part.CanCollide = false
@@ -182,116 +197,113 @@ RunService.Stepped:Connect(function()
 end)
 
 RunService.Heartbeat:Connect(function()
-	if State.SpeedEnabled then
-		applyCharacterStats()
+	if Settings.WalkSpeedActive then
+		syncWalkSpeed()
 	end
 
-	if State.AutoSteal then
+	if Settings.AutoStealActive then
 		local now = os.clock()
-		if now - lastStealTick >= Config.StealInterval then
-			lastStealTick = now
-			runAutoStealStep()
+		if now >= nextScanTime then
+			nextScanTime = now + Settings.ScanInterval
+			stepAutoSteal()
 		end
 	end
 end)
 
--- Build UI
-local ScreenGui = Instance.new("ScreenGui")
-ScreenGui.Name = "PuffHubGui"
-ScreenGui.ResetOnSpawn = false
-ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-ScreenGui.Parent = PlayerGui
+-- GUI Construction
+local gui = Instance.new("ScreenGui")
+gui.Name = "PuffHubOriginal"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = PlayerGui
 
-local MainFrame = Instance.new("Frame")
-MainFrame.Name = "MainFrame"
-MainFrame.Size = UDim2.fromOffset(440, 300)
-MainFrame.Position = UDim2.fromScale(0.5, 0.5) - UDim2.fromOffset(220, 150)
-MainFrame.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
-MainFrame.BorderSizePixel = 0
-MainFrame.Active = true
-MainFrame.Parent = ScreenGui
+local window = Instance.new("Frame")
+window.Name = "Window"
+window.Size = UDim2.fromOffset(450, 310)
+window.Position = UDim2.fromScale(0.5, 0.5) - UDim2.fromOffset(225, 155)
+window.BackgroundColor3 = Color3.fromRGB(14, 15, 22)
+window.BorderSizePixel = 0
+window.Active = true
+window.Parent = gui
 
-local MainCorner = Instance.new("UICorner")
-MainCorner.CornerRadius = UDim.new(0, 12)
-MainCorner.Parent = MainFrame
+local windowCorner = Instance.new("UICorner")
+windowCorner.CornerRadius = UDim.new(0, 12)
+windowCorner.Parent = window
 
-local MainStroke = Instance.new("UIStroke")
-MainStroke.Color = Color3.fromRGB(45, 52, 68)
-MainStroke.Thickness = 1
-MainStroke.Parent = MainFrame
+local windowStroke = Instance.new("UIStroke")
+windowStroke.Color = Color3.fromRGB(255, 95, 135)
+windowStroke.Thickness = 1.2
+windowStroke.Transparency = 0.35
+windowStroke.Parent = window
 
--- Top Bar
-local TopBar = Instance.new("Frame")
-TopBar.Name = "TopBar"
-TopBar.Size = UDim2.new(1, 0, 0, 40)
-TopBar.BackgroundColor3 = Color3.fromRGB(22, 25, 34)
-TopBar.BorderSizePixel = 0
-TopBar.Parent = MainFrame
+local header = Instance.new("Frame")
+header.Name = "Header"
+header.Size = UDim2.new(1, 0, 0, 42)
+header.BackgroundColor3 = Color3.fromRGB(21, 23, 34)
+header.BorderSizePixel = 0
+header.Parent = window
 
-local TopCorner = Instance.new("UICorner")
-TopCorner.CornerRadius = UDim.new(0, 12)
-TopCorner.Parent = TopBar
+local headerCorner = Instance.new("UICorner")
+headerCorner.CornerRadius = UDim.new(0, 12)
+headerCorner.Parent = header
 
-local TitleLabel = Instance.new("TextLabel")
-TitleLabel.Size = UDim2.new(1, -90, 1, 0)
-TitleLabel.Position = UDim2.fromOffset(14, 0)
-TitleLabel.BackgroundTransparency = 1
-TitleLabel.Font = Enum.Font.GothamBold
-TitleLabel.TextSize = 15
-TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
-TitleLabel.TextColor3 = Color3.fromRGB(240, 244, 255)
-TitleLabel.Text = "PUFF HUB  |  v2.0"
-TitleLabel.Parent = TopBar
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -96, 1, 0)
+title.Position = UDim2.fromOffset(14, 0)
+title.BackgroundTransparency = 1
+title.Font = Enum.Font.GothamBlack
+title.TextSize = 15
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.TextColor3 = Color3.fromRGB(255, 245, 250)
+title.Text = "PUFF HUB  //  ORIGINAL"
+title.Parent = header
 
-local MinBtn = Instance.new("TextButton")
-MinBtn.Size = UDim2.fromOffset(28, 24)
-MinBtn.Position = UDim2.new(1, -64, 0.5, -12)
-MinBtn.BackgroundColor3 = Color3.fromRGB(34, 39, 52)
-MinBtn.Font = Enum.Font.GothamBold
-MinBtn.TextSize = 14
-MinBtn.TextColor3 = Color3.fromRGB(220, 226, 240)
-MinBtn.Text = "-"
-MinBtn.Parent = TopBar
+local collapseBtn = Instance.new("TextButton")
+collapseBtn.Size = UDim2.fromOffset(28, 24)
+collapseBtn.Position = UDim2.new(1, -66, 0.5, -12)
+collapseBtn.BackgroundColor3 = Color3.fromRGB(36, 40, 58)
+collapseBtn.Font = Enum.Font.GothamBold
+collapseBtn.TextSize = 14
+collapseBtn.TextColor3 = Color3.fromRGB(235, 238, 250)
+collapseBtn.Text = "-"
+collapseBtn.Parent = header
 
-local MinCorner = Instance.new("UICorner")
-MinCorner.CornerRadius = UDim.new(0, 6)
-MinCorner.Parent = MinBtn
+Instance.new("UICorner", collapseBtn).CornerRadius = UDim.new(0, 6)
 
-local CloseBtn = Instance.new("TextButton")
-CloseBtn.Size = UDim2.fromOffset(28, 24)
-CloseBtn.Position = UDim2.new(1, -32, 0.5, -12)
-CloseBtn.BackgroundColor3 = Color3.fromRGB(165, 42, 58)
-CloseBtn.Font = Enum.Font.GothamBold
-CloseBtn.TextSize = 13
-CloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-CloseBtn.Text = "X"
-CloseBtn.Parent = TopBar
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(28, 24)
+closeBtn.Position = UDim2.new(1, -34, 0.5, -12)
+closeBtn.BackgroundColor3 = Color3.fromRGB(190, 48, 78)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 13
+closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeBtn.Text = "X"
+closeBtn.Parent = header
 
-local CloseCorner = Instance.new("UICorner")
-CloseCorner.CornerRadius = UDim.new(0, 6)
-CloseCorner.Parent = CloseBtn
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
 
--- Dragging support
+-- Dragging logic
 do
 	local dragging = false
-	local dragStart, startPos
+	local dragOrigin: Vector3?
+	local windowOrigin: UDim2?
 
-	TopBar.InputBegan:Connect(function(input)
+	header.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			dragging = true
-			dragStart = input.Position
-			startPos = MainFrame.Position
+			dragOrigin = input.Position
+			windowOrigin = window.Position
 		end
 	end)
 
 	UserInputService.InputChanged:Connect(function(input)
-		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			local delta = input.Position - dragStart
-			MainFrame.Position = UDim2.new(
-				startPos.X.Scale,
-				startPos.X.Offset + delta.X,
-				startPos.Y.Scale,
-				startPos.Y.Offset + delta.Y
+		if dragging and dragOrigin and windowOrigin and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragOrigin
+			window.Position = UDim2.new(
+				windowOrigin.X.Scale,
+				windowOrigin.X.Offset + delta.X,
+				windowOrigin.Y.Scale,
+				windowOrigin.Y.Offset + delta.Y
 			)
 		end
 	end)
@@ -303,38 +315,36 @@ do
 	end)
 end
 
--- Content area
-local Body = Instance.new("Frame")
-Body.Name = "Body"
-Body.Size = UDim2.new(1, 0, 1, -40)
-Body.Position = UDim2.fromOffset(0, 40)
-Body.BackgroundTransparency = 1
-Body.Parent = MainFrame
+local content = Instance.new("Frame")
+content.Name = "Content"
+content.Size = UDim2.new(1, 0, 1, -42)
+content.Position = UDim2.fromOffset(0, 42)
+content.BackgroundTransparency = 1
+content.Parent = window
 
-local Sidebar = Instance.new("Frame")
-Sidebar.Size = UDim2.fromOffset(120, 260)
-Sidebar.BackgroundColor3 = Color3.fromRGB(19, 22, 30)
-Sidebar.BorderSizePixel = 0
-Sidebar.Parent = Body
+local nav = Instance.new("Frame")
+nav.Size = UDim2.fromOffset(124, 268)
+nav.BackgroundColor3 = Color3.fromRGB(18, 20, 30)
+nav.BorderSizePixel = 0
+nav.Parent = content
 
-local SideList = Instance.new("UIListLayout")
-SideList.Padding = UDim.new(0, 6)
-SideList.Parent = Sidebar
+local navLayout = Instance.new("UIListLayout")
+navLayout.Padding = UDim.new(0, 6)
+navLayout.Parent = nav
 
-local SidePad = Instance.new("UIPadding")
-SidePad.PaddingTop = UDim.new(0, 10)
-SidePad.PaddingLeft = UDim.new(0, 8)
-SidePad.PaddingRight = UDim.new(0, 8)
-SidePad.Parent = Sidebar
+local navPad = Instance.new("UIPadding")
+navPad.PaddingTop = UDim.new(0, 10)
+navPad.PaddingLeft = UDim.new(0, 8)
+navPad.PaddingRight = UDim.new(0, 8)
+navPad.Parent = nav
 
-local Pages = Instance.new("Frame")
-Pages.Size = UDim2.new(1, -120, 1, 0)
--- Note: 440 - 120 = 320px width
-Pages.Position = UDim2.fromOffset(120, 0)
-Pages.BackgroundTransparency = 1
-Pages.Parent = Body
+local pageHost = Instance.new("Frame")
+pageHost.Size = UDim2.new(1, -124, 1, 0)
+pageHost.Position = UDim2.fromOffset(124, 0)
+pageHost.BackgroundTransparency = 1
+pageHost.Parent = content
 
-local function createPage(name)
+local function makePage(name: string): ScrollingFrame
 	local page = Instance.new("ScrollingFrame")
 	page.Name = name
 	page.Size = UDim2.new(1, 0, 1, 0)
@@ -343,7 +353,7 @@ local function createPage(name)
 	page.CanvasSize = UDim2.new(0, 0, 0, 0)
 	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
 	page.Visible = false
-	page.Parent = Pages
+	page.Parent = pageHost
 
 	local layout = Instance.new("UIListLayout")
 	layout.Padding = UDim.new(0, 8)
@@ -359,239 +369,223 @@ local function createPage(name)
 	return page
 end
 
-local stealPage = createPage("Steal")
-local movePage = createPage("Movement")
-local visualsPage = createPage("Visuals")
-stealPage.Visible = true
+local stealTab = makePage("Steal")
+local playerTab = makePage("Player")
+local visualTab = makePage("Visuals")
+stealTab.Visible = true
 
-local function createTabButton(text, targetPage, activeDefault)
+local function makeNavButton(label: string, target: ScrollingFrame, activeStart: boolean)
 	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(1, 0, 0, 32)
-	btn.BackgroundColor3 = activeDefault and Color3.fromRGB(0, 150, 210) or Color3.fromRGB(28, 32, 44)
-	btn.Font = Enum.Font.GothamSemibold
+	btn.Size = UDim2.new(1, 0, 0, 34)
+	btn.BackgroundColor3 = if activeStart then Color3.fromRGB(255, 95, 135) else Color3.fromRGB(28, 32, 46)
+	btn.Font = Enum.Font.GothamBold
 	btn.TextSize = 13
-	btn.TextColor3 = Color3.fromRGB(240, 244, 255)
-	btn.Text = text
-	btn.Parent = Sidebar
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.Text = label
+	btn.Parent = nav
 
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 7)
-	corner.Parent = btn
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 7)
 
 	btn.MouseButton1Click:Connect(function()
-		for _, child in ipairs(Pages:GetChildren()) do
+		for _, child in ipairs(pageHost:GetChildren()) do
 			if child:IsA("GuiObject") then
-				child.Visible = (child == targetPage)
+				child.Visible = (child == target)
 			end
 		end
-		for _, tab in ipairs(Sidebar:GetChildren()) do
-			if tab:IsA("TextButton") then
-				tab.BackgroundColor3 = (tab == btn) and Color3.fromRGB(0, 150, 210) or Color3.fromRGB(28, 32, 44)
+		for _, item in ipairs(nav:GetChildren()) do
+			if item:IsA("TextButton") then
+				item.BackgroundColor3 = if item == btn then Color3.fromRGB(255, 95, 135) else Color3.fromRGB(28, 32, 46)
 			end
 		end
 	end)
 end
 
-createTabButton("Auto Steal", stealPage, true)
-createTabButton("Movement", movePage, false)
-createTabButton("Visuals", visualsPage, false)
+makeNavButton("Auto Steal", stealTab, true)
+makeNavButton("Player", playerTab, false)
+makeNavButton("Visuals", visualTab, false)
 
-local function createToggle(parent, labelText, initialValue, onChanged)
+local function makeToggleRow(parent: Instance, text: string, defaultOn: boolean, callback: (boolean) -> ())
 	local row = Instance.new("Frame")
 	row.Size = UDim2.new(1, 0, 0, 38)
-	row.BackgroundColor3 = Color3.fromRGB(24, 28, 38)
+	row.BackgroundColor3 = Color3.fromRGB(23, 26, 38)
 	row.BorderSizePixel = 0
 	row.Parent = parent
 
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 8)
-	corner.Parent = row
+	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
 
-	local lbl = Instance.new("TextLabel")
-	lbl.Size = UDim2.new(1, -70, 1, 0)
-	lbl.Position = UDim2.fromOffset(12, 0)
-	lbl.BackgroundTransparency = 1
-	lbl.Font = Enum.Font.GothamSemibold
-	lbl.TextSize = 13
-	lbl.TextXAlignment = Enum.TextXAlignment.Left
-	lbl.TextColor3 = Color3.fromRGB(230, 235, 248)
-	lbl.Text = labelText
-	lbl.Parent = row
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(1, -72, 1, 0)
+	label.Position = UDim2.fromOffset(12, 0)
+	label.BackgroundTransparency = 1
+	label.Font = Enum.Font.GothamSemibold
+	label.TextSize = 13
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.TextColor3 = Color3.fromRGB(238, 241, 252)
+	label.Text = text
+	label.Parent = row
 
-	local pill = Instance.new("TextButton")
-	pill.Size = UDim2.fromOffset(46, 24)
-	pill.Position = UDim2.new(1, -56, 0.5, -12)
-	pill.BackgroundColor3 = initialValue and Color3.fromRGB(34, 197, 94) or Color3.fromRGB(58, 65, 84)
-	pill.Font = Enum.Font.GothamBold
-	pill.TextSize = 11
-	pill.TextColor3 = Color3.fromRGB(255, 255, 255)
-	pill.Text = initialValue and "ON" or "OFF"
-	pill.Parent = row
+	local switch = Instance.new("TextButton")
+	switch.Size = UDim2.fromOffset(48, 24)
+	switch.Position = UDim2.new(1, -58, 0.5, -12)
+	switch.BackgroundColor3 = if defaultOn then Color3.fromRGB(46, 204, 113) else Color3.fromRGB(58, 64, 84)
+	switch.Font = Enum.Font.GothamBold
+	switch.TextSize = 11
+	switch.TextColor3 = Color3.fromRGB(255, 255, 255)
+	switch.Text = if defaultOn then "ON" else "OFF"
+	switch.Parent = row
 
-	local pillCorner = Instance.new("UICorner")
-	pillCorner.CornerRadius = UDim.new(1, 0)
-	pillCorner.Parent = pill
+	Instance.new("UICorner", switch).CornerRadius = UDim.new(1, 0)
 
-	local current = initialValue
-	pill.MouseButton1Click:Connect(function()
-		current = not current
-		pill.BackgroundColor3 = current and Color3.fromRGB(34, 197, 94) or Color3.fromRGB(58, 65, 84)
-		pill.Text = current and "ON" or "OFF"
-		onChanged(current)
+	local active = defaultOn
+	switch.MouseButton1Click:Connect(function()
+		active = not active
+		switch.BackgroundColor3 = if active then Color3.fromRGB(46, 204, 113) else Color3.fromRGB(58, 64, 84)
+		switch.Text = if active then "ON" else "OFF"
+		callback(active)
 	end)
 end
 
-local function createActionButton(parent, labelText, onClick)
+local function makeButtonRow(parent: Instance, text: string, callback: () -> ())
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.new(1, 0, 0, 36)
-	btn.BackgroundColor3 = Color3.fromRGB(32, 38, 52)
-	btn.Font = Enum.Font.GothamSemibold
+	btn.BackgroundColor3 = Color3.fromRGB(32, 37, 54)
+	btn.Font = Enum.Font.GothamBold
 	btn.TextSize = 13
-	btn.TextColor3 = Color3.fromRGB(240, 244, 255)
-	btn.Text = labelText
+	btn.TextColor3 = Color3.fromRGB(245, 248, 255)
+	btn.Text = text
 	btn.Parent = parent
 
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 8)
-	corner.Parent = btn
-
-	btn.MouseButton1Click:Connect(onClick)
-	return btn
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+	btn.MouseButton1Click:Connect(callback)
 end
 
-local function createSlider(parent, labelText, minVal, maxVal, initialVal, onChanged)
+local function makeSliderRow(parent: Instance, text: string, minVal: number, maxVal: number, startVal: number, callback: (number) -> ())
 	local box = Instance.new("Frame")
 	box.Size = UDim2.new(1, 0, 0, 52)
-	box.BackgroundColor3 = Color3.fromRGB(24, 28, 38)
+	box.BackgroundColor3 = Color3.fromRGB(23, 26, 38)
 	box.BorderSizePixel = 0
 	box.Parent = parent
 
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 8)
-	corner.Parent = box
+	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 8)
 
-	local lbl = Instance.new("TextLabel")
-	lbl.Size = UDim2.new(1, -20, 0, 20)
-	lbl.Position = UDim2.fromOffset(10, 4)
-	lbl.BackgroundTransparency = 1
-	lbl.Font = Enum.Font.GothamSemibold
-	lbl.TextSize = 12
-	lbl.TextXAlignment = Enum.TextXAlignment.Left
-	lbl.TextColor3 = Color3.fromRGB(230, 235, 248)
-	lbl.Text = string.format("%s: %d", labelText, initialVal)
-	lbl.Parent = box
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(1, -20, 0, 20)
+	label.Position = UDim2.fromOffset(10, 4)
+	label.BackgroundTransparency = 1
+	label.Font = Enum.Font.GothamSemibold
+	label.TextSize = 12
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.TextColor3 = Color3.fromRGB(238, 241, 252)
+	label.Text = string.format("%s: %d", text, startVal)
+	label.Parent = box
 
 	local track = Instance.new("Frame")
 	track.Size = UDim2.new(1, -20, 0, 8)
 	track.Position = UDim2.fromOffset(10, 32)
-	track.BackgroundColor3 = Color3.fromRGB(45, 52, 68)
+	track.BackgroundColor3 = Color3.fromRGB(46, 52, 72)
 	track.BorderSizePixel = 0
 	track.Parent = box
 
-	local trackCorner = Instance.new("UICorner")
-	trackCorner.CornerRadius = UDim.new(1, 0)
-	trackCorner.Parent = track
+	Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
 
-	local ratio = math.clamp((initialVal - minVal) / (maxVal - minVal), 0, 1)
+	local initAlpha = math.clamp((startVal - minVal) / (maxVal - minVal), 0, 1)
 	local fill = Instance.new("Frame")
-	fill.Size = UDim2.new(ratio, 0, 1, 0)
-	fill.BackgroundColor3 = Color3.fromRGB(0, 175, 235)
+	fill.Size = UDim2.new(initAlpha, 0, 1, 0)
+	fill.BackgroundColor3 = Color3.fromRGB(255, 95, 135)
 	fill.BorderSizePixel = 0
 	fill.Parent = track
 
-	local fillCorner = Instance.new("UICorner")
-	fillCorner.CornerRadius = UDim.new(1, 0)
-	fillCorner.Parent = fill
+	Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
 
-	local sliding = false
-	local function updateFromX(xPos)
-		local alpha = math.clamp((xPos - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
-		local val = math.floor(minVal + (maxVal - minVal) * alpha + 0.5)
-		fill.Size = UDim2.new((val - minVal) / (maxVal - minVal), 0, 1, 0)
-		lbl.Text = string.format("%s: %d", labelText, val)
-		onChanged(val)
+	local draggingSlider = false
+	local function setFromScreenX(x: number)
+		local alpha = math.clamp((x - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+		local value = math.floor(minVal + (maxVal - minVal) * alpha + 0.5)
+		fill.Size = UDim2.new((value - minVal) / (maxVal - minVal), 0, 1, 0)
+		label.Text = string.format("%s: %d", text, value)
+		callback(value)
 	end
 
 	track.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			sliding = true
-			updateFromX(input.Position.X)
+			draggingSlider = true
+			setFromScreenX(input.Position.X)
 		end
 	end)
 
 	UserInputService.InputChanged:Connect(function(input)
-		if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			updateFromX(input.Position.X)
+		if draggingSlider and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			setFromScreenX(input.Position.X)
 		end
 	end)
 
 	UserInputService.InputEnded:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			sliding = false
+			draggingSlider = false
 		end
 	end)
 end
 
--- Auto Steal & Base tab
-createToggle(stealPage, "Auto Steal", State.AutoSteal, function(enabled)
-	State.AutoSteal = enabled
+-- Populate Auto Steal tab
+makeToggleRow(stealTab, "Auto Steal Loop", Settings.AutoStealActive, function(enabled)
+	Settings.AutoStealActive = enabled
 end)
 
-createSlider(stealPage, "Steal Range", 10, 120, Config.StealRange, function(val)
-	Config.StealRange = val
+makeSliderRow(stealTab, "Steal Radius", 10, 150, Settings.StealRadius, function(value)
+	Settings.StealRadius = value
 end)
 
-createActionButton(stealPage, "Save Current Base Spot", function()
-	local root = getRoot()
+makeButtonRow(stealTab, "Mark Current Base", function()
+	local root = getRootPart()
 	if root then
-		State.BaseCFrame = root.CFrame
+		Settings.SavedBase = root.CFrame
 	end
 end)
 
-createActionButton(stealPage, "TP To Saved Base", function()
-	local root = getRoot()
-	if root and State.BaseCFrame then
-		root.CFrame = State.BaseCFrame + Vector3.new(0, 2, 0)
+makeButtonRow(stealTab, "Return To Marked Base", function()
+	local root = getRootPart()
+	if root and Settings.SavedBase then
+		root.CFrame = Settings.SavedBase + Vector3.new(0, 2.5, 0)
 	end
 end)
 
--- Movement tab
-createToggle(movePage, "Custom WalkSpeed", State.SpeedEnabled, function(enabled)
-	State.SpeedEnabled = enabled
-	applyCharacterStats()
+-- Populate Player tab
+makeToggleRow(playerTab, "Speed Override", Settings.WalkSpeedActive, function(enabled)
+	Settings.WalkSpeedActive = enabled
+	syncWalkSpeed()
 end)
 
-createSlider(movePage, "WalkSpeed", 16, 120, State.WalkSpeed, function(val)
-	State.WalkSpeed = val
-	applyCharacterStats()
+makeSliderRow(playerTab, "WalkSpeed", 16, 125, Settings.WalkSpeedValue, function(value)
+	Settings.WalkSpeedValue = value
+	syncWalkSpeed()
 end)
 
-createToggle(movePage, "Infinite Jump", State.InfiniteJump, function(enabled)
-	State.InfiniteJump = enabled
+makeToggleRow(playerTab, "Infinite Jump", Settings.InfiniteJumpActive, function(enabled)
+	Settings.InfiniteJumpActive = enabled
 end)
 
-createToggle(movePage, "Noclip", State.Noclip, function(enabled)
-	State.Noclip = enabled
+makeToggleRow(playerTab, "Noclip", Settings.NoclipActive, function(enabled)
+	Settings.NoclipActive = enabled
 end)
 
-createToggle(movePage, "Anti-AFK", State.AntiAfk, function(enabled)
-	State.AntiAfk = enabled
+makeToggleRow(playerTab, "Anti-AFK", Settings.AntiAfkActive, function(enabled)
+	Settings.AntiAfkActive = enabled
 end)
 
--- Visuals tab
-createToggle(visualsPage, "Player ESP", State.PlayerEsp, function(enabled)
-	State.PlayerEsp = enabled
-	refreshEsp()
+-- Populate Visuals tab
+makeToggleRow(visualTab, "Player Highlights", Settings.EspActive, function(enabled)
+	Settings.EspActive = enabled
+	rebuildPlayerEsp()
 end)
 
-MinBtn.MouseButton1Click:Connect(function()
-	State.Minimized = not State.Minimized
-	Body.Visible = not State.Minimized
-	MainFrame.Size = State.Minimized and UDim2.fromOffset(440, 40) or UDim2.fromOffset(440, 300)
-	MinBtn.Text = State.Minimized and "+" or "-"
+collapseBtn.MouseButton1Click:Connect(function()
+	Settings.Collapsed = not Settings.Collapsed
+	content.Visible = not Settings.Collapsed
+	window.Size = if Settings.Collapsed then UDim2.fromOffset(450, 42) else UDim2.fromOffset(450, 310)
+	collapseBtn.Text = if Settings.Collapsed then "+" else "-"
 end)
 
-CloseBtn.MouseButton1Click:Connect(function()
-	clearEsp()
-	ScreenGui:Destroy()
+closeBtn.MouseButton1Click:Connect(function()
+	clearPlayerEsp()
+	gui:Destroy()
 end)
