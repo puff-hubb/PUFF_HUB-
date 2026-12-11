@@ -1,4 +1,4 @@
--- PUFF HUB // V4 Standalone Luau UI, Stealable Egg Detector & TP Steal Script
+-- PUFF HUB // V5 Navy Blue Edition — Rarity Egg Stealer & Detector
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -10,7 +10,7 @@ local TweenService = game:GetService("TweenService")
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
-for _, name in ipairs({ "PuffHubV4", "PuffHubV3", "PuffHubV2", "PuffHubOriginal" }) do
+for _, name in ipairs({ "PuffHubV5", "PuffHubV4", "PuffHubV3", "PuffHubV2", "PuffHubOriginal" }) do
 	local existing = PlayerGui:FindFirstChild(name)
 	if existing then
 		existing:Destroy()
@@ -33,20 +33,28 @@ local RarityWeights: { { token: string, score: number } } = {
 	{ token = "common", score = 30 },
 }
 
+local DefaultBlockedEventTokens: { string } = {
+	"event",
+	"limited",
+	"super hero",
+	"superhero",
+	"seasonal",
+}
+
 local Settings = {
 	TargetKeywords = { "steal", "grab", "collect", "take", "claim", "egg", "brainrot" },
-	ExcludeKeywords = {},
+	SkipKeywords = { "event", "limited", "super hero", "superhero" },
 	CustomFilter = "",
 	RarestFirst = true,
-	IncludeEventEggs = true,
+	BlockEventEggs = true,
 	EggDetectorEspActive = true,
 	TpStealActive = true,
 	TpReturnAfterSteal = true,
-	TpHoldDelay = 0.22,
-	StealCooldown = 0.85,
+	TpHoldDelay = 0.35,
+	StealCooldown = 1.40,
 	StealRadius = 90,
-	ScanInterval = 0.22,
-	PromptCacheRefreshInterval = 1.25,
+	ScanInterval = 0.25,
+	PromptCacheRefreshInterval = 1.35,
 	WalkSpeedValue = 16,
 	WalkSpeedActive = false,
 	InfiniteJumpActive = false,
@@ -130,12 +138,17 @@ local function getPromptLabel(prompt: ProximityPrompt): string
 	return table.concat(parts, " ")
 end
 
-local function isExcludedPrompt(lowered: string): boolean
-	if not Settings.IncludeEventEggs and string.find(lowered, "event", 1, true) then
-		return true
+local function isBlockedByEventFilter(lowered: string): boolean
+	if not Settings.BlockEventEggs then
+		return false
 	end
-	for _, bad in ipairs(Settings.ExcludeKeywords) do
-		if bad ~= "" and string.find(lowered, string.lower(bad), 1, true) then
+	for _, token in ipairs(DefaultBlockedEventTokens) do
+		if string.find(lowered, token, 1, true) then
+			return true
+		end
+	end
+	for _, skipWord in ipairs(Settings.SkipKeywords) do
+		if skipWord ~= "" and string.find(lowered, string.lower(skipWord), 1, true) then
 			return true
 		end
 	end
@@ -146,7 +159,7 @@ local function matchesTargetPrompt(prompt: ProximityPrompt): (boolean, string, s
 	local combined = getPromptLabel(prompt)
 	local lowered = string.lower(combined)
 
-	if isExcludedPrompt(lowered) then
+	if isBlockedByEventFilter(lowered) then
 		return false, combined, lowered
 	end
 
@@ -238,31 +251,36 @@ local function attachEggMarker(candidate: EggCandidate, isBest: boolean)
 	end
 
 	local tag = Instance.new("BillboardGui")
-	tag.Name = "PuffEggDetectorTag"
+	tag.Name = "PuffNavyEggTag"
 	tag.Adornee = adornee
-	tag.Size = UDim2.fromOffset(150, 34)
+	tag.Size = UDim2.fromOffset(156, 32)
 	tag.StudsOffset = Vector3.new(0, 3.2, 0)
 	tag.AlwaysOnTop = true
 	tag.Parent = PlayerGui
 
 	local pill = Instance.new("Frame")
 	pill.Size = UDim2.fromScale(1, 1)
-	pill.BackgroundColor3 = if isBest then Color3.fromRGB(255, 70, 155) else Color3.fromRGB(14, 20, 34)
-	pill.BackgroundTransparency = 0.15
+	pill.BackgroundColor3 = if isBest then Color3.fromRGB(37, 99, 235) else Color3.fromRGB(10, 22, 48)
+	pill.BackgroundTransparency = 0.12
 	pill.BorderSizePixel = 0
 	pill.Parent = tag
 
 	Instance.new("UICorner", pill).CornerRadius = UDim.new(1, 0)
+
+	local pillStroke = Instance.new("UIStroke")
+	pillStroke.Color = if isBest then Color3.fromRGB(125, 211, 252) else Color3.fromRGB(56, 189, 248)
+	pillStroke.Thickness = 1.2
+	pillStroke.Parent = pill
 
 	local text = Instance.new("TextLabel")
 	text.Size = UDim2.fromScale(1, 1)
 	text.BackgroundTransparency = 1
 	text.Font = Enum.Font.GothamBold
 	text.TextSize = 10
-	text.TextColor3 = Color3.fromRGB(255, 255, 255)
+	text.TextColor3 = Color3.fromRGB(240, 249, 255)
 	text.TextWrapped = true
 	local cleanName = string.match(candidate.label, "%S+") or "EGG"
-	text.Text = string.format("%s%s [%.0fm]", if isBest then "* " else "", string.sub(cleanName, 1, 18), candidate.dist)
+	text.Text = string.format("%s%s [%.0fm]", if isBest then "BEST " else "", string.sub(cleanName, 1, 16), candidate.dist)
 	text.Parent = pill
 
 	EggMarkers[candidate.prompt] = tag
@@ -352,9 +370,9 @@ local function executeTpSteal(target: EggCandidate)
 
 		local returnCFrame = Settings.SavedBase or root.CFrame
 		PromptLastFired[target.prompt] = os.clock()
-		setStatus("TP -> " .. string.sub(target.label, 1, 22), Color3.fromRGB(255, 85, 165))
+		setStatus("TP -> " .. string.sub(target.label, 1, 20), Color3.fromRGB(125, 211, 252))
 
-		local goalCFrame = CFrame.new(target.pos + Vector3.new(0, 2.2, 0))
+		local goalCFrame = CFrame.new(target.pos + Vector3.new(0, 2.4, 0))
 		snapRootTo(goalCFrame)
 
 		local elapsed = 0
@@ -364,7 +382,7 @@ local function executeTpSteal(target: EggCandidate)
 			end
 			snapRootTo(goalCFrame)
 			firePromptOnce(target.prompt)
-			local dt = task.wait(0.04)
+			local dt = task.wait(0.06)
 			elapsed += dt
 		end
 
@@ -372,7 +390,7 @@ local function executeTpSteal(target: EggCandidate)
 			snapRootTo(returnCFrame + Vector3.new(0, 1.5, 0))
 		end
 
-		setStatus(if Settings.AutoStealActive then "SCANNING EGGS" else "STANDBY", Color3.fromRGB(35, 235, 255))
+		setStatus(if Settings.AutoStealActive then "NAVY SCAN // READY" else "STANDBY", Color3.fromRGB(56, 189, 248))
 		busyStealing = false
 	end)
 end
@@ -391,7 +409,7 @@ local function stepAutoSteal(now: number)
 	local list, best = scanStealableEggs(root.Position)
 	if not best then
 		if Settings.AutoStealActive and not busyStealing then
-			setStatus(string.format("EGGS: %d | WAITING", #list), Color3.fromRGB(35, 235, 255))
+			setStatus(string.format("VALID EGGS: %d | IDLE", #list), Color3.fromRGB(56, 189, 248))
 		end
 		return
 	end
@@ -404,7 +422,7 @@ local function stepAutoSteal(now: number)
 		executeTpSteal(best)
 	else
 		PromptLastFired[best.prompt] = now
-		setStatus("FIRE -> " .. string.sub(best.label, 1, 22), Color3.fromRGB(45, 240, 160))
+		setStatus("FIRE -> " .. string.sub(best.label, 1, 20), Color3.fromRGB(96, 165, 250))
 		firePromptOnce(best.prompt)
 	end
 end
@@ -427,10 +445,10 @@ local function rebuildPlayerEsp()
 	for _, plr in ipairs(Players:GetPlayers()) do
 		if plr ~= LocalPlayer and plr.Character and plr.Character.Parent then
 			local highlight = Instance.new("Highlight")
-			highlight.Name = "PuffHubHighlight"
-			highlight.FillColor = Color3.fromRGB(35, 235, 255)
-			highlight.OutlineColor = Color3.fromRGB(255, 85, 165)
-			highlight.FillTransparency = 0.52
+			highlight.Name = "PuffNavyHighlight"
+			highlight.FillColor = Color3.fromRGB(37, 99, 235)
+			highlight.OutlineColor = Color3.fromRGB(125, 211, 252)
+			highlight.FillTransparency = 0.50
 			highlight.OutlineTransparency = 0.05
 			highlight.Parent = plr.Character
 			EspObjects[plr] = highlight
@@ -465,18 +483,18 @@ local function applyNoclipStep()
 	end
 end
 
--- GUI Construction
+-- Navy Blue GUI Construction
 local gui = Instance.new("ScreenGui")
-gui.Name = "PuffHubV4"
+gui.Name = "PuffHubV5"
 gui.ResetOnSpawn = false
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.Parent = PlayerGui
 
 local window = Instance.new("Frame")
 window.Name = "Window"
-window.Size = UDim2.fromOffset(540, 370)
-window.Position = UDim2.fromScale(0.5, 0.5) - UDim2.fromOffset(270, 185)
-window.BackgroundColor3 = Color3.fromRGB(9, 11, 18)
+window.Size = UDim2.fromOffset(548, 376)
+window.Position = UDim2.fromScale(0.5, 0.5) - UDim2.fromOffset(274, 188)
+window.BackgroundColor3 = Color3.fromRGB(7, 16, 36)
 window.BorderSizePixel = 0
 window.Active = true
 window.Parent = gui
@@ -484,15 +502,15 @@ window.Parent = gui
 Instance.new("UICorner", window).CornerRadius = UDim.new(0, 14)
 
 local windowStroke = Instance.new("UIStroke")
-windowStroke.Color = Color3.fromRGB(35, 235, 255)
+windowStroke.Color = Color3.fromRGB(56, 189, 248)
 windowStroke.Thickness = 1.5
 windowStroke.Transparency = 0.2
 windowStroke.Parent = window
 
 local windowGradient = Instance.new("UIGradient")
 windowGradient.Color = ColorSequence.new({
-	ColorSequenceKeypoint.new(0, Color3.fromRGB(15, 19, 32)),
-	ColorSequenceKeypoint.new(1, Color3.fromRGB(8, 10, 17)),
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(12, 27, 58)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(6, 13, 29)),
 })
 windowGradient.Rotation = 135
 windowGradient.Parent = window
@@ -500,7 +518,7 @@ windowGradient.Parent = window
 local header = Instance.new("Frame")
 header.Name = "Header"
 header.Size = UDim2.new(1, 0, 0, 48)
-header.BackgroundColor3 = Color3.fromRGB(15, 19, 32)
+header.BackgroundColor3 = Color3.fromRGB(11, 24, 52)
 header.BorderSizePixel = 0
 header.Parent = window
 
@@ -509,36 +527,36 @@ Instance.new("UICorner", header).CornerRadius = UDim.new(0, 14)
 local accentStrip = Instance.new("Frame")
 accentStrip.Size = UDim2.new(0, 5, 0, 26)
 accentStrip.Position = UDim2.fromOffset(12, 11)
-accentStrip.BackgroundColor3 = Color3.fromRGB(255, 85, 165)
+accentStrip.BackgroundColor3 = Color3.fromRGB(56, 189, 248)
 accentStrip.BorderSizePixel = 0
 accentStrip.Parent = header
 
 Instance.new("UICorner", accentStrip).CornerRadius = UDim.new(1, 0)
 
 local title = Instance.new("TextLabel")
-title.Size = UDim2.new(0.35, 0, 1, 0)
+title.Size = UDim2.new(0.36, 0, 1, 0)
 title.Position = UDim2.fromOffset(24, 0)
 title.BackgroundTransparency = 1
 title.Font = Enum.Font.GothamBlack
 title.TextSize = 15
 title.TextXAlignment = Enum.TextXAlignment.Left
-title.TextColor3 = Color3.fromRGB(242, 248, 255)
-title.Text = "PUFF HUB // V4"
+title.TextColor3 = Color3.fromRGB(240, 249, 255)
+title.Text = "PUFF HUB // NAVY"
 title.Parent = header
 
 local statusBadge = Instance.new("Frame")
-statusBadge.Size = UDim2.new(0.43, 0, 0, 26)
+statusBadge.Size = UDim2.new(0.42, 0, 0, 26)
 statusBadge.Position = UDim2.new(0.39, 0, 0.5, -13)
-statusBadge.BackgroundColor3 = Color3.fromRGB(10, 13, 22)
+statusBadge.BackgroundColor3 = Color3.fromRGB(7, 15, 34)
 statusBadge.BorderSizePixel = 0
 statusBadge.Parent = header
 
 Instance.new("UICorner", statusBadge).CornerRadius = UDim.new(1, 0)
 
 local statusStroke = Instance.new("UIStroke")
-statusStroke.Color = Color3.fromRGB(35, 235, 255)
+statusStroke.Color = Color3.fromRGB(56, 189, 248)
 statusStroke.Thickness = 1
-statusStroke.Transparency = 0.45
+statusStroke.Transparency = 0.35
 statusStroke.Parent = statusBadge
 
 local statusLabel = Instance.new("TextLabel")
@@ -549,7 +567,7 @@ statusLabel.Font = Enum.Font.Code
 statusLabel.TextSize = 11
 statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
 statusLabel.TextXAlignment = Enum.TextXAlignment.Center
-statusLabel.TextColor3 = Color3.fromRGB(35, 235, 255)
+statusLabel.TextColor3 = Color3.fromRGB(125, 211, 252)
 statusLabel.Text = "STANDBY"
 statusLabel.Parent = statusBadge
 
@@ -564,10 +582,10 @@ end
 local collapseBtn = Instance.new("TextButton")
 collapseBtn.Size = UDim2.fromOffset(28, 24)
 collapseBtn.Position = UDim2.new(1, -68, 0.5, -12)
-collapseBtn.BackgroundColor3 = Color3.fromRGB(28, 35, 54)
+collapseBtn.BackgroundColor3 = Color3.fromRGB(19, 41, 75)
 collapseBtn.Font = Enum.Font.GothamBold
 collapseBtn.TextSize = 14
-collapseBtn.TextColor3 = Color3.fromRGB(235, 242, 255)
+collapseBtn.TextColor3 = Color3.fromRGB(224, 242, 254)
 collapseBtn.Text = "-"
 collapseBtn.Parent = header
 
@@ -576,7 +594,7 @@ Instance.new("UICorner", collapseBtn).CornerRadius = UDim.new(0, 7)
 local closeBtn = Instance.new("TextButton")
 closeBtn.Size = UDim2.fromOffset(28, 24)
 closeBtn.Position = UDim2.new(1, -34, 0.5, -12)
-closeBtn.BackgroundColor3 = Color3.fromRGB(220, 52, 95)
+closeBtn.BackgroundColor3 = Color3.fromRGB(29, 78, 216)
 closeBtn.Font = Enum.Font.GothamBold
 closeBtn.TextSize = 13
 closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -626,8 +644,8 @@ content.BackgroundTransparency = 1
 content.Parent = window
 
 local nav = Instance.new("Frame")
-nav.Size = UDim2.fromOffset(146, 322)
-nav.BackgroundColor3 = Color3.fromRGB(13, 16, 26)
+nav.Size = UDim2.fromOffset(148, 328)
+nav.BackgroundColor3 = Color3.fromRGB(9, 20, 44)
 nav.BorderSizePixel = 0
 nav.Parent = content
 
@@ -642,8 +660,8 @@ navPad.PaddingRight = UDim.new(0, 8)
 navPad.Parent = nav
 
 local pageHost = Instance.new("Frame")
-pageHost.Size = UDim2.new(1, -146, 1, 0)
-pageHost.Position = UDim2.fromOffset(146, 0)
+pageHost.Size = UDim2.new(1, -148, 1, 0)
+pageHost.Position = UDim2.fromOffset(148, 0)
 pageHost.BackgroundTransparency = 1
 pageHost.Parent = content
 
@@ -653,7 +671,7 @@ local function makePage(name: string): ScrollingFrame
 	page.Size = UDim2.new(1, 0, 1, 0)
 	page.BackgroundTransparency = 1
 	page.ScrollBarThickness = 4
-	page.ScrollBarImageColor3 = Color3.fromRGB(35, 235, 255)
+	page.ScrollBarImageColor3 = Color3.fromRGB(56, 189, 248)
 	page.CanvasSize = UDim2.new(0, 0, 0, 0)
 	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
 	page.Visible = false
@@ -682,10 +700,10 @@ stealTab.Visible = true
 local function makeNavButton(label: string, target: ScrollingFrame, activeStart: boolean)
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.new(1, 0, 0, 38)
-	btn.BackgroundColor3 = if activeStart then Color3.fromRGB(35, 235, 255) else Color3.fromRGB(22, 27, 42)
+	btn.BackgroundColor3 = if activeStart then Color3.fromRGB(37, 99, 235) else Color3.fromRGB(16, 35, 68)
 	btn.Font = Enum.Font.GothamBold
 	btn.TextSize = 13
-	btn.TextColor3 = if activeStart then Color3.fromRGB(8, 12, 20) else Color3.fromRGB(235, 242, 255)
+	btn.TextColor3 = Color3.fromRGB(240, 249, 255)
 	btn.Text = label
 	btn.Parent = nav
 
@@ -701,9 +719,8 @@ local function makeNavButton(label: string, target: ScrollingFrame, activeStart:
 			if item:IsA("TextButton") then
 				local selected = (item == btn)
 				TweenService:Create(item, TweenInfo.new(0.14), {
-					BackgroundColor3 = if selected then Color3.fromRGB(35, 235, 255) else Color3.fromRGB(22, 27, 42),
+					BackgroundColor3 = if selected then Color3.fromRGB(37, 99, 235) else Color3.fromRGB(16, 35, 68),
 				}):Play()
-				item.TextColor3 = if selected then Color3.fromRGB(8, 12, 20) else Color3.fromRGB(235, 242, 255)
 			end
 		end
 	end))
@@ -717,16 +734,16 @@ makeNavButton("VISUALS", visualTab, false)
 local function makeToggleRow(parent: Instance, text: string, defaultOn: boolean, callback: (boolean) -> ())
 	local row = Instance.new("Frame")
 	row.Size = UDim2.new(1, 0, 0, 38)
-	row.BackgroundColor3 = Color3.fromRGB(18, 22, 35)
+	row.BackgroundColor3 = Color3.fromRGB(12, 27, 56)
 	row.BorderSizePixel = 0
 	row.Parent = parent
 
 	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
 
 	local rowStroke = Instance.new("UIStroke")
-	rowStroke.Color = Color3.fromRGB(45, 55, 82)
+	rowStroke.Color = Color3.fromRGB(30, 64, 124)
 	rowStroke.Thickness = 1
-	rowStroke.Transparency = 0.55
+	rowStroke.Transparency = 0.35
 	rowStroke.Parent = row
 
 	local label = Instance.new("TextLabel")
@@ -736,17 +753,17 @@ local function makeToggleRow(parent: Instance, text: string, defaultOn: boolean,
 	label.Font = Enum.Font.GothamSemibold
 	label.TextSize = 13
 	label.TextXAlignment = Enum.TextXAlignment.Left
-	label.TextColor3 = Color3.fromRGB(240, 246, 255)
+	label.TextColor3 = Color3.fromRGB(224, 242, 254)
 	label.Text = text
 	label.Parent = row
 
 	local switch = Instance.new("TextButton")
 	switch.Size = UDim2.fromOffset(50, 24)
 	switch.Position = UDim2.new(1, -60, 0.5, -12)
-	switch.BackgroundColor3 = if defaultOn then Color3.fromRGB(35, 235, 160) else Color3.fromRGB(50, 58, 82)
+	switch.BackgroundColor3 = if defaultOn then Color3.fromRGB(14, 165, 233) else Color3.fromRGB(23, 45, 84)
 	switch.Font = Enum.Font.GothamBold
 	switch.TextSize = 11
-	switch.TextColor3 = Color3.fromRGB(10, 14, 22)
+	switch.TextColor3 = Color3.fromRGB(255, 255, 255)
 	switch.Text = if defaultOn then "ON" else "OFF"
 	switch.Parent = row
 
@@ -755,7 +772,7 @@ local function makeToggleRow(parent: Instance, text: string, defaultOn: boolean,
 	local active = defaultOn
 	trackConnection(switch.MouseButton1Click:Connect(function()
 		active = not active
-		switch.BackgroundColor3 = if active then Color3.fromRGB(35, 235, 160) else Color3.fromRGB(50, 58, 82)
+		switch.BackgroundColor3 = if active then Color3.fromRGB(14, 165, 233) else Color3.fromRGB(23, 45, 84)
 		switch.Text = if active then "ON" else "OFF"
 		callback(active)
 	end))
@@ -764,10 +781,10 @@ end
 local function makeButtonRow(parent: Instance, text: string, callback: () -> ())
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.new(1, 0, 0, 36)
-	btn.BackgroundColor3 = Color3.fromRGB(26, 32, 50)
+	btn.BackgroundColor3 = Color3.fromRGB(19, 44, 88)
 	btn.Font = Enum.Font.GothamBold
 	btn.TextSize = 13
-	btn.TextColor3 = Color3.fromRGB(245, 249, 255)
+	btn.TextColor3 = Color3.fromRGB(240, 249, 255)
 	btn.Text = text
 	btn.Parent = parent
 
@@ -778,7 +795,7 @@ end
 local function makeInputRow(parent: Instance, placeholder: string, callback: (string) -> ())
 	local box = Instance.new("Frame")
 	box.Size = UDim2.new(1, 0, 0, 38)
-	box.BackgroundColor3 = Color3.fromRGB(18, 22, 35)
+	box.BackgroundColor3 = Color3.fromRGB(12, 27, 56)
 	box.BorderSizePixel = 0
 	box.Parent = parent
 
@@ -787,14 +804,14 @@ local function makeInputRow(parent: Instance, placeholder: string, callback: (st
 	local inputBox = Instance.new("TextBox")
 	inputBox.Size = UDim2.new(1, -20, 1, -8)
 	inputBox.Position = UDim2.fromOffset(10, 4)
-	inputBox.BackgroundColor3 = Color3.fromRGB(11, 14, 23)
+	inputBox.BackgroundColor3 = Color3.fromRGB(7, 16, 36)
 	inputBox.ClearTextOnFocus = false
 	inputBox.Font = Enum.Font.Code
 	inputBox.TextSize = 12
 	inputBox.TextXAlignment = Enum.TextXAlignment.Left
-	inputBox.TextColor3 = Color3.fromRGB(235, 246, 255)
+	inputBox.TextColor3 = Color3.fromRGB(224, 242, 254)
 	inputBox.PlaceholderText = placeholder
-	inputBox.PlaceholderColor3 = Color3.fromRGB(125, 138, 168)
+	inputBox.PlaceholderColor3 = Color3.fromRGB(125, 165, 215)
 	inputBox.Text = ""
 	inputBox.Parent = box
 
@@ -808,7 +825,7 @@ end
 local function makeSliderRow(parent: Instance, text: string, minVal: number, maxVal: number, startVal: number, step: number, callback: (number) -> ())
 	local box = Instance.new("Frame")
 	box.Size = UDim2.new(1, 0, 0, 52)
-	box.BackgroundColor3 = Color3.fromRGB(18, 22, 35)
+	box.BackgroundColor3 = Color3.fromRGB(12, 27, 56)
 	box.BorderSizePixel = 0
 	box.Parent = parent
 
@@ -828,14 +845,14 @@ local function makeSliderRow(parent: Instance, text: string, minVal: number, max
 	label.Font = Enum.Font.GothamSemibold
 	label.TextSize = 12
 	label.TextXAlignment = Enum.TextXAlignment.Left
-	label.TextColor3 = Color3.fromRGB(240, 246, 255)
+	label.TextColor3 = Color3.fromRGB(224, 242, 254)
 	label.Text = formatValue(startVal)
 	label.Parent = box
 
 	local track = Instance.new("Frame")
 	track.Size = UDim2.new(1, -20, 0, 8)
 	track.Position = UDim2.fromOffset(10, 32)
-	track.BackgroundColor3 = Color3.fromRGB(40, 48, 70)
+	track.BackgroundColor3 = Color3.fromRGB(23, 45, 84)
 	track.BorderSizePixel = 0
 	track.Parent = box
 
@@ -844,7 +861,7 @@ local function makeSliderRow(parent: Instance, text: string, minVal: number, max
 	local initAlpha = math.clamp((startVal - minVal) / (maxVal - minVal), 0, 1)
 	local fill = Instance.new("Frame")
 	fill.Size = UDim2.new(initAlpha, 0, 1, 0)
-	fill.BackgroundColor3 = Color3.fromRGB(255, 85, 165)
+	fill.BackgroundColor3 = Color3.fromRGB(56, 189, 248)
 	fill.BorderSizePixel = 0
 	fill.Parent = track
 
@@ -888,11 +905,19 @@ end
 -- Populate TP STEAL tab
 makeToggleRow(stealTab, "Auto Steal Loop", Settings.AutoStealActive, function(enabled)
 	Settings.AutoStealActive = enabled
-	setStatus(if enabled then "SCANNING EGGS" else "STANDBY", if enabled then Color3.fromRGB(35, 235, 255) else Color3.fromRGB(160, 175, 205))
+	setStatus(if enabled then "NAVY SCAN // READY" else "STANDBY", if enabled then Color3.fromRGB(56, 189, 248) else Color3.fromRGB(125, 211, 252))
 	if enabled then
 		refreshPromptCache()
 		nextCacheTime = os.clock() + Settings.PromptCacheRefreshInterval
 	end
+end)
+
+makeToggleRow(stealTab, "Block Event / Limited Eggs", Settings.BlockEventEggs, function(enabled)
+	Settings.BlockEventEggs = enabled
+end)
+
+makeToggleRow(stealTab, "Rarest Egg Priority", Settings.RarestFirst, function(enabled)
+	Settings.RarestFirst = enabled
 end)
 
 makeToggleRow(stealTab, "TP To Target Egg", Settings.TpStealActive, function(enabled)
@@ -903,15 +928,11 @@ makeToggleRow(stealTab, "Return After TP Steal", Settings.TpReturnAfterSteal, fu
 	Settings.TpReturnAfterSteal = enabled
 end)
 
-makeToggleRow(stealTab, "Rarest Egg Priority", Settings.RarestFirst, function(enabled)
-	Settings.RarestFirst = enabled
-end)
-
-makeSliderRow(stealTab, "TP Hold Delay (s)", 0.08, 1.20, Settings.TpHoldDelay, 0.05, function(value)
+makeSliderRow(stealTab, "TP Hold Delay (s)", 0.15, 1.50, Settings.TpHoldDelay, 0.05, function(value)
 	Settings.TpHoldDelay = value
 end)
 
-makeSliderRow(stealTab, "Steal Cooldown (s)", 0.35, 3.00, Settings.StealCooldown, 0.05, function(value)
+makeSliderRow(stealTab, "Steal Cooldown (s)", 0.60, 4.00, Settings.StealCooldown, 0.05, function(value)
 	Settings.StealCooldown = value
 end)
 
@@ -919,7 +940,7 @@ makeButtonRow(stealTab, "Mark Current Base", function()
 	local root = getRootPart()
 	if root then
 		Settings.SavedBase = root.CFrame
-		setStatus("BASE MARKED", Color3.fromRGB(35, 235, 160))
+		setStatus("BASE MARKED", Color3.fromRGB(125, 211, 252))
 	end
 end)
 
@@ -927,7 +948,7 @@ makeButtonRow(stealTab, "Return To Marked Base", function()
 	local root = getRootPart()
 	if root and Settings.SavedBase then
 		snapRootTo(Settings.SavedBase + Vector3.new(0, 2.5, 0))
-		setStatus("RETURNED TO BASE", Color3.fromRGB(35, 235, 255))
+		setStatus("RETURNED TO BASE", Color3.fromRGB(56, 189, 248))
 	end
 end)
 
@@ -945,11 +966,7 @@ makeToggleRow(detectorTab, "Egg Detector ESP Tags", Settings.EggDetectorEspActiv
 	end
 end)
 
-makeToggleRow(detectorTab, "Include Event Eggs", Settings.IncludeEventEggs, function(enabled)
-	Settings.IncludeEventEggs = enabled
-end)
-
-makeInputRow(detectorTab, "Egg Filter (e.g. event, egg, secret)", function(text)
+makeInputRow(detectorTab, "Target Filter (blank = all non-event)", function(text)
 	Settings.CustomFilter = text
 end)
 
@@ -962,7 +979,7 @@ makeButtonRow(detectorTab, "Scan & Highlight Eggs Now", function()
 	local root = getRootPart()
 	if root then
 		local list, best = scanStealableEggs(root.Position)
-		setStatus(string.format("DETECTED: %d | BEST: %s", #list, best and string.sub(best.label, 1, 12) or "NONE"), Color3.fromRGB(35, 235, 160))
+		setStatus(string.format("VALID: %d | TOP: %s", #list, best and string.sub(best.label, 1, 10) or "NONE"), Color3.fromRGB(125, 211, 252))
 	end
 end)
 
@@ -1110,7 +1127,7 @@ end
 trackConnection(collapseBtn.MouseButton1Click:Connect(function()
 	Settings.Collapsed = not Settings.Collapsed
 	content.Visible = not Settings.Collapsed
-	window.Size = if Settings.Collapsed then UDim2.fromOffset(540, 48) else UDim2.fromOffset(540, 370)
+	window.Size = if Settings.Collapsed then UDim2.fromOffset(548, 48) else UDim2.fromOffset(548, 376)
 	collapseBtn.Text = if Settings.Collapsed then "+" else "-"
 end))
 
