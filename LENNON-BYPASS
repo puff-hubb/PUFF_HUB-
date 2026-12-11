@@ -1,45 +1,54 @@
 --!strict
--- Luau module: Egg sequence controller with toggleable UI and always-on background loop
+-- Full Luau module: Area rarest-egg scanner (Divine highest), TP-grab-return loop, and toggleable HUD
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
 local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
 
--- Build-dependent config: verify instance names and attribute keys against the live game hierarchy
 local Config = {
     EggContainerPath = { "Workspace", "Eggs" }, -- UNKNOWN: confirm exact folder/model path in live Explorer
-    ClaimTargetPath = { "Workspace", "ClaimZone" }, -- UNKNOWN: confirm claim part/position or remote
-    StealableAttribute = "Stealable", -- UNKNOWN: confirm attribute name (e.g., "Stealable" / "IsEvent")
-    EventAttribute = "IsEvent",
-    RarityAttribute = "RarityWeight", -- UNKNOWN: confirm numeric rarity attribute or lookup table
+    ClaimTargetPath = { "Workspace", "ClaimZone" }, -- UNKNOWN: confirm claim part/model or keep nil to return to origin CFrame
+    ScanRadius = 250, -- Studs around HRP to scan for egg candidates
+    IncludeDescendantCandidates = true,
+    StealableAttribute = "Stealable", -- UNKNOWN: confirm attribute name if present
+    EventAttribute = "IsEvent", -- UNKNOWN: confirm event attribute name if present
+    RarityAttribute = "RarityWeight", -- UNKNOWN: confirm numeric rarity attribute name
     RarityOrder = {
-        Common = 1,
-        Uncommon = 2,
-        Rare = 3,
-        Epic = 4,
-        Legendary = 5,
-        Mythic = 6,
-        Secret = 7,
+        Common = 10,
+        Uncommon = 20,
+        Rare = 30,
+        Epic = 40,
+        Legendary = 50,
+        Mythic = 60,
+        Secret = 70,
+        Eternal = 90,
+        Divine = 100,
     } :: { [string]: number },
     ToggleKey = Enum.KeyCode.RightShift,
-    StepDelay = 0.08,
-    AutoStealEnabledByDefault = true,
-    BackgroundGuardsEnabled = true,
+    GrabDelay = 0.06,
+    ReturnDelay = 0.06,
+    AutoStealDefault = true,
 }
 
-type EggEntry = {
+type CandidateEgg = {
     Instance: Instance,
     Part: BasePart,
     Score: number,
+    Distance: number,
+    Label: string,
 }
 
 local State = {
-    AutoSteal = Config.AutoStealEnabledByDefault,
+    AutoSteal = Config.AutoStealDefault,
     Busy = false,
-    UiVisible = true,
+    UiOpen = true,
+    LastTargetName = "Scanning...",
+    LastTargetScore = 0,
+    LastStatus = "IDLE",
 }
 
 local function resolvePath(root: Instance, pathList: { string }): Instance?
@@ -53,7 +62,7 @@ local function resolvePath(root: Instance, pathList: { string }): Instance?
     return current
 end
 
-local function getCharacterRoot(): BasePart?
+local function getHrp(): BasePart?
     local character = LocalPlayer.Character
     if not character then
         return nil
@@ -65,18 +74,7 @@ local function getCharacterRoot(): BasePart?
     return nil
 end
 
-local function isValidStealableEgg(inst: Instance): BasePart?
-    if inst:GetAttribute(Config.EventAttribute) == true then
-        return nil
-    end
-    if inst:GetAttribute(Config.StealableAttribute) == false then
-        return nil
-    end
-    local nameLower = string.lower(inst.Name)
-    if string.find(nameLower, "event", 1, true) then
-        return nil
-    end
-
+local function resolveAnchorPart(inst: Instance): BasePart?
     if inst:IsA("BasePart") then
         return inst
     end
@@ -84,65 +82,143 @@ local function isValidStealableEgg(inst: Instance): BasePart?
         if inst.PrimaryPart and inst.PrimaryPart:IsA("BasePart") then
             return inst.PrimaryPart
         end
-        local candidate = inst:FindFirstChildWhichIsA("BasePart", true)
-        if candidate then
-            return candidate
-        end
+        return inst:FindFirstChildWhichIsA("BasePart", true)
     end
     return nil
 end
 
-local function getEggScore(inst: Instance): number
-    local numericAttr = inst:GetAttribute(Config.RarityAttribute)
-    if typeof(numericAttr) == "number" and numericAttr == numericAttr then
-        return numericAttr
+local function isEventOrNonStealable(inst: Instance): boolean
+    if inst:GetAttribute(Config.EventAttribute) == true then
+        return true
     end
-    local rarityStr = inst:GetAttribute("Rarity")
-    if typeof(rarityStr) == "string" and Config.RarityOrder[rarityStr] then
-        return Config.RarityOrder[rarityStr]
+    if inst:GetAttribute(Config.StealableAttribute) == false then
+        return true
     end
-    return 1
+
+    local current: Instance? = inst
+    while current and current ~= game do
+        if current:GetAttribute(Config.EventAttribute) == true or current:GetAttribute(Config.StealableAttribute) == false then
+            return true
+        end
+        local lowerName = string.lower(current.Name)
+        if string.find(lowerName, "event", 1, true) then
+            return true
+        end
+        current = current.Parent
+    end
+
+    return false
 end
 
-local function findRarestStealableEgg(): EggEntry?
-    local container = resolvePath(game, Config.EggContainerPath)
-    if not container then
-        return nil
+local function scoreEgg(inst: Instance): (number, string)
+    local rarityLabel = ""
+    local numericScore: number? = nil
+
+    local attrVal = inst:GetAttribute(Config.RarityAttribute)
+    if typeof(attrVal) == "number" and attrVal == attrVal then
+        numericScore = attrVal
     end
 
-    local best: EggEntry? = nil
-    for _, child in ipairs(container:GetChildren()) do
-        local part = isValidStealableEgg(child)
-        if part then
-            local score = getEggScore(child)
-            if not best or score > best.Score then
-                best = {
-                    Instance = child,
-                    Part = part,
-                    Score = score,
-                }
+    local rarityStr = inst:GetAttribute("Rarity") or inst:GetAttribute("EggRarity") or inst:GetAttribute("Tier")
+    if typeof(rarityStr) == "string" and rarityStr ~= "" then
+        rarityLabel = rarityStr
+        local mapped = Config.RarityOrder[rarityStr]
+        if mapped and (not numericScore or mapped > numericScore) then
+            numericScore = mapped
+        end
+    end
+
+    if not numericScore then
+        local lower = string.lower(inst.Name)
+        for tierName, tierScore in pairs(Config.RarityOrder) do
+            if string.find(lower, string.lower(tierName), 1, true) then
+                numericScore = tierScore
+                rarityLabel = tierName
+                break
             end
         end
     end
+
+    local finalScore = numericScore or 1
+    local display = if rarityLabel ~= "" then string.format("%s [%s]", inst.Name, rarityLabel) else inst.Name
+    return finalScore, display
+end
+
+local function collectEggNodes(): { Instance }
+    local nodes: { Instance } = {}
+    local container = resolvePath(game, Config.EggContainerPath)
+    if container then
+        for _, child in ipairs(container:GetChildren()) do
+            table.insert(nodes, child)
+            if Config.IncludeDescendantCandidates then
+                for _, desc in ipairs(child:GetDescendants()) do
+                    if desc:IsA("Model") or desc:IsA("BasePart") then
+                        table.insert(nodes, desc)
+                    end
+                end
+            end
+        end
+    end
+    return nodes
+end
+
+local function scanAreaRarestEgg(originPos: Vector3): CandidateEgg?
+    local nodes = collectEggNodes()
+    local best: CandidateEgg? = nil
+
+    for _, inst in ipairs(nodes) do
+        if isEventOrNonStealable(inst) then
+            continue
+        end
+
+        local part = resolveAnchorPart(inst)
+        if not part or not part:IsDescendantOf(workspace) then
+            continue
+        end
+
+        local dist = (part.Position - originPos).Magnitude
+        if dist > Config.ScanRadius then
+            continue
+        end
+
+        local score, label = scoreEgg(inst)
+        local isBetter = false
+        if not best then
+            isBetter = true
+        elseif score > best.Score then
+            isBetter = true
+        elseif score == best.Score and dist < best.Distance then
+            isBetter = true
+        end
+
+        if isBetter then
+            best = {
+                Instance = inst,
+                Part = part,
+                Score = score,
+                Distance = dist,
+                Label = label,
+            }
+        end
+    end
+
     return best
 end
 
-local function getClaimCFrame(): CFrame?
-    local claimObj = resolvePath(game, Config.ClaimTargetPath)
-    if not claimObj then
-        return nil
+local function getClaimDestination(fallback: CFrame): CFrame
+    local claimInst = resolvePath(game, Config.ClaimTargetPath)
+    if not claimInst then
+        return fallback
     end
-    if claimObj:IsA("BasePart") then
-        return claimObj.CFrame + Vector3.new(0, claimObj.Size.Y * 0.5 + 3, 0)
+    local part = resolveAnchorPart(claimInst)
+    if part then
+        return part.CFrame + Vector3.new(0, part.Size.Y * 0.5 + 3, 0)
     end
-    if claimObj:IsA("Model") and claimObj.PrimaryPart then
-        return claimObj.PrimaryPart.CFrame + Vector3.new(0, claimObj.PrimaryPart.Size.Y * 0.5 + 3, 0)
-    end
-    return nil
+    return fallback
 end
 
-local function fireGrabTriggers(eggInstance: Instance, hrp: BasePart)
-    for _, desc in ipairs(eggInstance:GetDescendants()) do
+local function triggerEggGrab(eggInst: Instance, hrp: BasePart)
+    for _, desc in ipairs(eggInst:GetDescendants()) do
         if desc:IsA("ProximityPrompt") then
             pcall(function()
                 fireproximityprompt(desc)
@@ -159,63 +235,86 @@ local function fireGrabTriggers(eggInstance: Instance, hrp: BasePart)
             end)
         end
     end
+
+    local anchor = resolveAnchorPart(eggInst)
+    if anchor then
+        pcall(function()
+            firetouchinterest(hrp, anchor, 0)
+            task.wait()
+            firetouchinterest(hrp, anchor, 1)
+        end)
+    end
 end
 
-local function runStealCycle()
-    if State.Busy or not State.AutoSteal then
-        return
-    end
-    State.Busy = true
-
-    local hrp = getCharacterRoot()
-    local returnCFrame = hrp and hrp.CFrame or nil
-    local target = findRarestStealableEgg()
-    local claimCFrame = getClaimCFrame() or returnCFrame
-
-    if hrp and target and returnCFrame then
-        -- Step 1: Teleport to target rarest stealable egg
-        hrp.CFrame = target.Part.CFrame + Vector3.new(0, 2.5, 0)
-        task.wait(Config.StepDelay)
-
-        -- Step 2: Grab egg via available prompt/click/touch triggers
-        fireGrabTriggers(target.Instance, hrp)
-        task.wait(Config.StepDelay)
-
-        -- Step 3: Teleport back to claim / origin
-        local updatedHrp = getCharacterRoot()
-        if updatedHrp and claimCFrame then
-            updatedHrp.CFrame = claimCFrame
-        end
+local function executeTpGrabClaim(): boolean
+    local hrp = getHrp()
+    if not hrp then
+        State.LastStatus = "NO HRP"
+        return false
     end
 
-    State.Busy = false
+    local returnCFrame = hrp.CFrame
+    local target = scanAreaRarestEgg(hrp.Position)
+    if not target then
+        State.LastTargetName = "None in range"
+        State.LastTargetScore = 0
+        State.LastStatus = "SCANNING"
+        return false
+    end
+
+    State.LastTargetName = target.Label
+    State.LastTargetScore = target.Score
+    State.LastStatus = "TP -> EGG"
+
+    hrp.CFrame = target.Part.CFrame + Vector3.new(0, 2.5, 0)
+    if Config.GrabDelay > 0 then
+        task.wait(Config.GrabDelay)
+    end
+
+    local activeHrp = getHrp()
+    if activeHrp then
+        State.LastStatus = "GRABBING"
+        triggerEggGrab(target.Instance, activeHrp)
+    end
+
+    if Config.ReturnDelay > 0 then
+        task.wait(Config.ReturnDelay)
+    end
+
+    local finalHrp = getHrp()
+    if finalHrp then
+        State.LastStatus = "RETURNING"
+        finalHrp.CFrame = getClaimDestination(returnCFrame)
+    end
+
+    State.LastStatus = "CLAIMED"
+    return true
 end
 
--- Background guard loop outside UI state (always active while Config.BackgroundGuardsEnabled is true)
 task.spawn(function()
     while true do
-        if Config.BackgroundGuardsEnabled then
-            local hrp = getCharacterRoot()
-            if hrp and hrp.Anchored then
-                hrp.Anchored = false
+        local hrp = getHrp()
+        if hrp and not State.Busy then
+            local preview = scanAreaRarestEgg(hrp.Position)
+            if preview then
+                State.LastTargetName = preview.Label
+                State.LastTargetScore = preview.Score
+            else
+                State.LastTargetName = "None in range"
+                State.LastTargetScore = 0
             end
-        end
-        task.wait(0.25)
-    end
-end)
 
--- Main auto-steal loop independent of UI visibility
-task.spawn(function()
-    while true do
-        if State.AutoSteal then
-            runStealCycle()
+            if State.AutoSteal and preview then
+                State.Busy = true
+                executeTpGrabClaim()
+                State.Busy = false
+            end
         end
         RunService.Heartbeat:Wait()
     end
 end)
 
--- Minimal UI: only Auto Steal toggle and open/close visibility control
-local function buildMinimalUi()
+local function mountCoolUi()
     local parentGui: Instance = LocalPlayer:WaitForChild("PlayerGui")
     pcall(function()
         if gethui then
@@ -225,96 +324,162 @@ local function buildMinimalUi()
         end
     end)
 
-    local existing = parentGui:FindFirstChild("StickyAutoStealUi")
-    if existing then
-        existing:Destroy()
+    local old = parentGui:FindFirstChild("StickyRarestEggHud")
+    if old then
+        old:Destroy()
     end
 
-    local screenGui = Instance.new("ScreenGui")
-    screenGui.Name = "StickyAutoStealUi"
-    screenGui.ResetOnSpawn = false
-    screenGui.Parent = parentGui
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "StickyRarestEggHud"
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = parentGui
 
-    local openChip = Instance.new("TextButton")
-    openChip.Name = "OpenChip"
-    openChip.Size = UDim2.fromOffset(110, 32)
-    openChip.Position = UDim2.fromOffset(16, 16)
-    openChip.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
-    openChip.TextColor3 = Color3.fromRGB(240, 244, 248)
-    openChip.Font = Enum.Font.GothamBold
-    openChip.TextSize = 13
-    openChip.Text = "OPEN UI"
-    openChip.Visible = not State.UiVisible
-    openChip.Parent = screenGui
+    local openPill = Instance.new("TextButton")
+    openPill.Name = "OpenPill"
+    openPill.Size = UDim2.fromOffset(124, 34)
+    openPill.Position = UDim2.fromOffset(18, 18)
+    openPill.BackgroundColor3 = Color3.fromRGB(16, 19, 28)
+    openPill.TextColor3 = Color3.fromRGB(125, 249, 255)
+    openPill.Font = Enum.Font.GothamBold
+    openPill.TextSize = 12
+    openPill.Text = "OPEN HUD"
+    openPill.Visible = not State.UiOpen
+    openPill.Parent = gui
 
-    local frame = Instance.new("Frame")
-    frame.Name = "MainPanel"
-    frame.Size = UDim2.fromOffset(210, 92)
-    frame.Position = UDim2.fromOffset(16, 16)
-    frame.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
-    frame.BorderSizePixel = 0
-    frame.Visible = State.UiVisible
-    frame.Parent = screenGui
+    local openCorner = Instance.new("UICorner")
+    openCorner.CornerRadius = UDim.new(0, 10)
+    openCorner.Parent = openPill
 
-    local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, -44, 0, 28)
-    title.Position = UDim2.fromOffset(10, 4)
-    title.BackgroundTransparency = 1
-    title.TextXAlignment = Enum.TextXAlignment.Left
-    title.Font = Enum.Font.GothamBold
-    title.TextSize = 13
-    title.TextColor3 = Color3.fromRGB(240, 244, 248)
-    title.Text = "EGG SEQUENCE"
-    title.Parent = frame
+    local openStroke = Instance.new("UIStroke")
+    openStroke.Color = Color3.fromRGB(72, 195, 255)
+    openStroke.Thickness = 1.2
+    openStroke.Parent = openPill
+
+    local card = Instance.new("Frame")
+    card.Name = "MainCard"
+    card.Size = UDim2.fromOffset(252, 136)
+    card.Position = UDim2.fromOffset(18, 18)
+    card.BackgroundColor3 = Color3.fromRGB(13, 16, 24)
+    card.BorderSizePixel = 0
+    card.Visible = State.UiOpen
+    card.Parent = gui
+
+    local cardCorner = Instance.new("UICorner")
+    cardCorner.CornerRadius = UDim.new(0, 14)
+    cardCorner.Parent = card
+
+    local gradient = Instance.new("UIGradient")
+    gradient.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(18, 23, 36)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(10, 12, 20)),
+    })
+    gradient.Rotation = 135
+    gradient.Parent = card
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(76, 178, 255)
+    stroke.Thickness = 1.25
+    stroke.Transparency = 0.25
+    stroke.Parent = card
+
+    local headerLabel = Instance.new("TextLabel")
+    headerLabel.Size = UDim2.new(1, -54, 0, 24)
+    headerLabel.Position = UDim2.fromOffset(14, 10)
+    headerLabel.BackgroundTransparency = 1
+    headerLabel.TextXAlignment = Enum.TextXAlignment.Left
+    headerLabel.Font = Enum.Font.GothamBlack
+    headerLabel.TextSize = 13
+    headerLabel.TextColor3 = Color3.fromRGB(238, 245, 255)
+    headerLabel.Text = "EGG RADAR // TP"
+    headerLabel.Parent = card
 
     local closeBtn = Instance.new("TextButton")
-    closeBtn.Size = UDim2.fromOffset(26, 24)
-    closeBtn.Position = UDim2.new(1, -32, 0, 6)
-    closeBtn.BackgroundColor3 = Color3.fromRGB(45, 48, 58)
-    closeBtn.TextColor3 = Color3.fromRGB(240, 244, 248)
+    closeBtn.Size = UDim2.fromOffset(28, 24)
+    closeBtn.Position = UDim2.new(1, -40, 0, 10)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(28, 34, 50)
+    closeBtn.TextColor3 = Color3.fromRGB(210, 224, 245)
     closeBtn.Font = Enum.Font.GothamBold
     closeBtn.TextSize = 12
-    closeBtn.Text = "X"
-    closeBtn.Parent = frame
+    closeBtn.Text = "—"
+    closeBtn.Parent = card
 
-    local autoBtn = Instance.new("TextButton")
-    autoBtn.Size = UDim2.new(1, -20, 0, 38)
-    autoBtn.Position = UDim2.fromOffset(10, 40)
-    autoBtn.Font = Enum.Font.GothamBold
-    autoBtn.TextSize = 13
-    autoBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-    autoBtn.Parent = frame
+    local closeCorner = Instance.new("UICorner")
+    closeCorner.CornerRadius = UDim.new(0, 8)
+    closeCorner.Parent = closeBtn
 
-    local function refreshVisuals()
-        frame.Visible = State.UiVisible
-        openChip.Visible = not State.UiVisible
-        autoBtn.Text = State.AutoSteal and "AUTO STEAL: ON" or "AUTO STEAL: OFF"
-        autoBtn.BackgroundColor3 = State.AutoSteal and Color3.fromRGB(34, 139, 87) or Color3.fromRGB(120, 45, 45)
+    local targetLabel = Instance.new("TextLabel")
+    targetLabel.Size = UDim2.new(1, -28, 0, 20)
+    targetLabel.Position = UDim2.fromOffset(14, 38)
+    targetLabel.BackgroundTransparency = 1
+    targetLabel.TextXAlignment = Enum.TextXAlignment.Left
+    targetLabel.TextTruncate = Enum.TextTruncate.AtEnd
+    targetLabel.Font = Enum.Font.GothamMedium
+    targetLabel.TextSize = 12
+    targetLabel.TextColor3 = Color3.fromRGB(130, 232, 255)
+    targetLabel.Text = "Target: Scanning..."
+    targetLabel.Parent = card
+
+    local toggleBtn = Instance.new("TextButton")
+    toggleBtn.Size = UDim2.new(1, -28, 0, 42)
+    toggleBtn.Position = UDim2.fromOffset(14, 74)
+    toggleBtn.Font = Enum.Font.GothamBold
+    toggleBtn.TextSize = 13
+    toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    toggleBtn.Parent = card
+
+    local btnCorner = Instance.new("UICorner")
+    btnCorner.CornerRadius = UDim.new(0, 10)
+    btnCorner.Parent = toggleBtn
+
+    local function syncUi()
+        card.Visible = State.UiOpen
+        openPill.Visible = not State.UiOpen
+
+        targetLabel.Text = string.format("Target: %s (%d)", State.LastTargetName, State.LastTargetScore)
+        if State.AutoSteal then
+            toggleBtn.Text = string.format("AUTO STEAL: ACTIVE  [%s]", State.LastStatus)
+            toggleBtn.BackgroundColor3 = Color3.fromRGB(18, 148, 104)
+        else
+            toggleBtn.Text = string.format("AUTO STEAL: PAUSED  [%s]", State.LastStatus)
+            toggleBtn.BackgroundColor3 = Color3.fromRGB(138, 42, 62)
+        end
     end
 
-    autoBtn.MouseButton1Click:Connect(function()
+    toggleBtn.MouseButton1Click:Connect(function()
         State.AutoSteal = not State.AutoSteal
-        refreshVisuals()
+        TweenService:Create(toggleBtn, TweenInfo.new(0.12), { Size = UDim2.new(1, -32, 0, 40) }):Play()
+        task.delay(0.12, function()
+            TweenService:Create(toggleBtn, TweenInfo.new(0.12), { Size = UDim2.new(1, -28, 0, 42) }):Play()
+        end)
+        syncUi()
     end)
 
     closeBtn.MouseButton1Click:Connect(function()
-        State.UiVisible = false
-        refreshVisuals()
+        State.UiOpen = false
+        syncUi()
     end)
 
-    openChip.MouseButton1Click:Connect(function()
-        State.UiVisible = true
-        refreshVisuals()
+    openPill.MouseButton1Click:Connect(function()
+        State.UiOpen = true
+        syncUi()
     end)
 
     UserInputService.InputBegan:Connect(function(input, gameProcessed)
         if not gameProcessed and input.KeyCode == Config.ToggleKey then
-            State.UiVisible = not State.UiVisible
-            refreshVisuals()
+            State.UiOpen = not State.UiOpen
+            syncUi()
         end
     end)
 
-    refreshVisuals()
+    task.spawn(function()
+        while gui.Parent do
+            syncUi()
+            task.wait(0.15)
+        end
+    end)
+
+    syncUi()
 end
 
-buildMinimalUi()
+mountCoolUi()
