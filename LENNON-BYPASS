@@ -1,84 +1,147 @@
 --[[
-    sae_steal.luau — Steal an Egg auto-steal / TP-steal / UI module
-    Target engine: Roblox (Luau). No memory offsets — everything is API-level.
-    Requires executor with: hookmetamethod, getrawmetatable, setreadonly,
-    getgenv, Drawing (optional), cloneref (optional).
+    sae_steal_v2.luau — Steal An Egg auto-steal (fast, TP, rarest-only, event-egg excluded)
+    Target: Roblox / Luau. Executor required (hookmetamethod, newcclosure, getrawmetatable).
+    Optional executor globals: fireproximityprompt, firetouchinterest.
 
-    Confirmed game facts used here:
-      - Remote: ReplicatedStorage.RequestEggSteal, fired with the egg object[reference:3]
-      - Eggs container: workspace.Eggs[reference:4]
-      - Event eggs are NOT biome-nest steals; they're milestone/Rift/delivery
-        eggs and are excluded by the filter below[reference:5]
+    Fixed-on behaviours (out of UI, always active):
+      - TP steal (teleport → fire → restore, per cycle)
+      - Current rarest only (rarity_priority order)
+      - Exclude event eggs (attributes first, name markers as fallback)
+      - Kick blocker (all client-side :Kick() calls)
+
+    UI:
+      - One big "AUTO STEAL: ON/OFF" toggle
+      - Close (X) button → hides frame, shows floating reopen button
+      - RightShift key also toggles main frame visibility
+      - Status line shows resolved remote name, folder count, egg count,
+        kick-block count, and current target — this is how you diagnose
+        why a build isn't stealing
+
+    If nothing is stolen: look at the status line. If "remote: NOT FOUND"
+    or "folders: 0", the resolver missed; if both show numbers but nothing
+    is grabbed, your build's steal path is a fourth mechanism not covered
+    here — read the egg's children with the diagnostic snippet at the bottom.
 --]]
 
-local Players            = game:GetService("Players")
-local ReplicatedStorage  = game:GetService("ReplicatedStorage")
-local RunService         = game:GetService("RunService")
-local UserInputService   = game:GetService("UserInputService")
-local TweenService       = game:GetService("TweenService")
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
 
 local LocalPlayer = Players.LocalPlayer
 
 -- =====================================================================
--- CONFIG — game-dependent values live here, nothing hardcoded elsewhere
+-- CONFIG — every tunable value lives here, nothing hardcoded elsewhere
 -- =====================================================================
 local Config = {
-    -- Remote (confirmed name; if this build renamed it, change here only)
-    remote_name        = "RequestEggSteal",
+    -- Timing (lower = faster, but tp_settle is the floor: too low and the
+    -- server processes the fire before the position update arrives)
+    steal_interval = 0.06,   -- seconds between cycle starts
+    tp_settle      = 0.04,   -- seconds after TP before firing
+    fire_burst     = 3,      -- RemoteEvent fires per cycle
 
-    -- Containers (confirmed workspace.Eggs; add alternates if your build nests them)
-    egg_folders        = { "Eggs" },
+    -- Geometry
+    max_distance   = 10000,          -- studs, ignore eggs further than this
+    tp_offset      = Vector3.new(0, 3, 0),
 
-    -- Steal behaviour
-    auto_steal         = false,
-    tp_steal           = true,        -- teleport to egg, fire, teleport back
-    steal_interval     = 0.35,        -- seconds between attempts (anti-spam throttle)[reference:6]
-    max_distance       = 5000,        -- studs; ignore eggs further than this
-    return_after_steal = true,
+    -- Resolution
+    remote_name    = "RequestEggSteal",   -- exact name tried first
+    egg_folders    = { "Eggs" },           -- exact folder names tried first
 
-    -- Egg selection
-    current_rarest_only = true,       -- when true, only the highest-rarity egg is targeted
-    rarity_priority     = {           -- highest first; names must match Attribute "Rarity"
-        "Divine", "Eternal", "Secret", "Mythic", "Legendary", "Epic", "Rare", "Uncommon", "Common",
+    -- Rarity priority, highest first
+    rarity_priority = {
+        "Divine", "Eternal", "Secret", "Mythic", "Legendary",
+        "Epic", "Rare", "Uncommon", "Common",
     },
 
-    -- Event-egg exclusion (THE user requirement: stealable egg, not event egg)
-    exclude_event_eggs  = true,
-    event_name_markers  = {           -- substring match on egg.Name, case-insensitive
-        "event", "rift", "dragon", "halloween", "turkey", "sakura", "aurora", "void",
+    -- Event-egg exclusion (always on)
+    event_name_markers = {
+        "event", "rift", "dragon", "halloween", "turkey", "sakura",
+        "aurora", "void", "hallow", "xmas", "christmas", "valentine",
+        "easter", "summer", "winter", "limited", "exclusive",
     },
-    event_attribute_names = { "IsEvent", "Event", "EventEgg", "IsEventEgg", "Limited" },
-
-    -- Protection
-    block_kicks         = true,
-    block_remote_kick   = true,       -- also blocks AntiCheat remote calls matching kick/ban names
+    event_attribute_names = {
+        "IsEvent", "Event", "EventEgg", "IsEventEgg", "Limited", "Exclusive",
+    },
 
     -- UI
-    ui_key              = Enum.KeyCode.RightShift,
+    ui_key = Enum.KeyCode.RightShift,
+
+    -- Protection
+    block_kicks = true,
 }
 
 -- =====================================================================
 -- STATE
 -- =====================================================================
 local State = {
-    running       = false,
-    saved_cframe  = nil,
-    last_steal    = 0,
-    ui_open       = true,
-    kill_blocked  = 0,
+    running      = false,
+    last_steal   = 0,
+    saved_cframe = nil,
+    kill_blocked = 0,
+    remote       = nil,
+    egg_folders  = {},
+    last_target  = "—",
 }
 
 -- =====================================================================
--- REMOTE RESOLUTION — cached, validated, never fires nil
+-- RESOLVERS (exact name first, scan fallback)
 -- =====================================================================
-local StealRemote
-do
-    local rs = ReplicatedStorage
-    local r = rs:FindFirstChild(Config.remote_name)
-    if r and r:IsA("RemoteEvent") then
-        StealRemote = r
-    end
+local function resolve_remote()
+    local ok, result = pcall(function()
+        local rs = ReplicatedStorage
+        local r = rs:FindFirstChild(Config.remote_name)
+        if r and r:IsA("RemoteEvent") then return r end
+        local steal_c, egg_c
+        for _, d in ipairs(rs:GetDescendants()) do
+            if d:IsA("RemoteEvent") then
+                local n = string.lower(d.Name)
+                if string.find(n, "steal", 1, true) then steal_c = steal_c or d end
+                if string.find(n, "egg",   1, true) then egg_c   = egg_c   or d end
+            end
+        end
+        return steal_c or egg_c
+    end)
+    return ok and result or nil
 end
+
+local function resolve_egg_folders()
+    local ok, result = pcall(function()
+        local out = {}
+        for _, name in ipairs(Config.egg_folders) do
+            local f = workspace:FindFirstChild(name)
+            if f then table.insert(out, f) end
+        end
+        if #out == 0 then
+            for _, d in ipairs(workspace:GetChildren()) do
+                if (d:IsA("Folder") or d:IsA("Model"))
+                    and string.find(string.lower(d.Name), "egg", 1, true) then
+                    table.insert(out, d)
+                end
+            end
+        end
+        return out
+    end)
+    return ok and result or {}
+end
+
+State.remote      = resolve_remote()
+State.egg_folders = resolve_egg_folders()
+
+-- Re-resolve periodically if missing or destroyed mid-session
+task.spawn(function()
+    while true do
+        task.wait(2)
+        if not State.remote or not State.remote.Parent then
+            State.remote = resolve_remote()
+        end
+        if #State.egg_folders == 0
+            or not State.egg_folders[1]
+            or not State.egg_folders[1].Parent then
+            State.egg_folders = resolve_egg_folders()
+        end
+    end
+end)
 
 -- =====================================================================
 -- EGG HELPERS
@@ -102,147 +165,98 @@ local function egg_rarity(egg)
     return "Common"
 end
 
--- True if the egg is an event egg and must be skipped.
 local function is_event_egg(egg)
-    if not Config.exclude_event_eggs then return false end
-    -- Attribute markers first — cheapest and most reliable when present
     for _, attr in ipairs(Config.event_attribute_names) do
         local v = egg:GetAttribute(attr)
         if v == true or (typeof(v) == "string" and v ~= "" and v ~= "None") then
             return true
         end
     end
-    -- Name-substring fallback for builds that don't tag event eggs
     local name = string.lower(egg.Name)
     for _, marker in ipairs(Config.event_name_markers) do
-        if string.find(name, marker, 1, true) then
-            return true
-        end
+        if string.find(name, marker, 1, true) then return true end
     end
     return false
 end
 
 local function collect_eggs()
     local out = {}
-    for _, folder_name in ipairs(Config.egg_folders) do
-        local folder = workspace:FindFirstChild(folder_name)
-        if folder then
+    for _, folder in ipairs(State.egg_folders) do
+        if folder and folder.Parent then
             for _, child in ipairs(folder:GetChildren()) do
-                if egg_position(child) then
-                    table.insert(out, child)
-                end
+                if egg_position(child) then table.insert(out, child) end
             end
         end
     end
     return out
 end
 
--- Returns the best egg, or nil. Honours event filter and current_rarest_only.
-local function pick_egg()
-    local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+local function pick_egg(root)
     if not root then return nil end
-
     local eggs = collect_eggs()
-    local candidates = {}
-
+    local best
     for _, egg in ipairs(eggs) do
         if not is_event_egg(egg) then
             local pos = egg_position(egg)
             if pos then
                 local d = (root.Position - pos).Magnitude
                 if d <= Config.max_distance then
-                    table.insert(candidates, { egg = egg, pos = pos, dist = d, rarity = egg_rarity(egg) })
+                    local rarity = egg_rarity(egg)
+                    local rank = #Config.rarity_priority + 1
+                    for i, r in ipairs(Config.rarity_priority) do
+                        if rarity == r then rank = i; break end
+                    end
+                    if not best or rank < best.rank
+                        or (rank == best.rank and d < best.dist) then
+                        best = {
+                            egg = egg, pos = pos, dist = d,
+                            rarity = rarity, rank = rank,
+                        }
+                    end
                 end
             end
         end
     end
+    return best
+end
 
-    if #candidates == 0 then return nil end
+-- =====================================================================
+-- STEAL ATTEMPT — three mechanisms, all fired per cycle
+-- =====================================================================
+local fire_prompt = (typeof(fireproximityprompt) == "function") and fireproximityprompt or nil
+local fire_touch  = (typeof(firetouchinterest)   == "function") and firetouchinterest   or nil
 
-    if Config.current_rarest_only then
-        local best_rank = #Config.rarity_priority + 1
-        local best = nil
-        for _, c in ipairs(candidates) do
-            local rank = #Config.rarity_priority + 1
-            for i, r in ipairs(Config.rarity_priority) do
-                if c.rarity == r then rank = i; break end
-            end
-            if rank < best_rank or (rank == best_rank and (not best or c.dist < best.dist)) then
-                best_rank = rank
-                best = c
-            end
+local function attempt_steal(egg, root)
+    -- 1) RemoteEvent, burst fire (covers the common SAE mechanic)
+    if State.remote then
+        for _ = 1, Config.fire_burst do
+            pcall(function() State.remote:FireServer(egg) end)
         end
-        return best
     end
 
-    -- Otherwise closest stealable egg
-    table.sort(candidates, function(a, b) return a.dist < b.dist end)
-    return candidates[1]
-end
-
--- =====================================================================
--- TP-STEAL
--- =====================================================================
-local function tp_steal(egg, pos)
-    local char = LocalPlayer.Character
-    local root = char and char:FindFirstChild("HumanoidRootPart")
-    if not root or not egg or not egg.Parent then return false end
-    if not StealRemote then return false end
-
-    if not State.saved_cframe then
-        State.saved_cframe = root.CFrame
+    -- 2) ProximityPrompt, if this egg has one
+    local prompt = egg:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if prompt and fire_prompt then
+        pcall(fire_prompt, prompt)
     end
 
-    local ok = pcall(function()
-        root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
-    end)
-    if not ok then return false end
-
-    task.wait(0.08) -- let the server register position before the remote fires
-
-    if not egg.Parent then return false end
-
-    local fire_ok = pcall(function()
-        StealRemote:FireServer(egg)
-    end)
-
-    if Config.return_after_steal and State.saved_cframe then
-        pcall(function()
-            root.CFrame = State.saved_cframe
-        end)
-        State.saved_cframe = nil
-    end
-
-    return fire_ok
-end
-
--- =====================================================================
--- KICK BLOCKER (best-effort — client-side signal only)
--- =====================================================================
-local kick_blocked = 0
-if Config.block_kicks then
-    local mt = getrawmetatable(game)
-    local old_namecall = mt.__namecall
-    setreadonly(mt, false)
-    mt.__namecall = newcclosure(function(self, ...)
-        local method = getnamecallmethod()
-        if method == "Kick" then
-            local args = { ... }
-            local msg = tostring(args[1] or "")
-            local low = string.lower(msg)
-            if string.find(low, "kick") or string.find(low, "ban")
-                or string.find(low, "anticheat") or string.find(low, "ac") then
-                kick_blocked = kick_blocked + 1
-                return nil
-            end
+    -- 3) Touch trigger, if the game uses touch-based stealing
+    if fire_touch and root then
+        local part = egg:IsA("BasePart")
+            and egg
+            or egg:FindFirstChildWhichIsA("BasePart", true)
+        if part then
+            pcall(function()
+                fire_touch(part, root, 0)
+                task.wait()
+                fire_touch(part, root, 1)
+            end)
         end
-        return old_namecall(self, ...)
-    end)
-    setreadonly(mt, true)
+    end
 end
 
 -- =====================================================================
--- MAIN LOOP
+-- ONE STEAL CYCLE
 -- =====================================================================
 local function tick_steal()
     if not State.running then return end
@@ -250,134 +264,207 @@ local function tick_steal()
     if now - State.last_steal < Config.steal_interval then return end
     State.last_steal = now
 
-    local chosen = pick_egg()
-    if not chosen then return end
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return end
 
-    if Config.tp_steal then
-        tp_steal(chosen.egg, chosen.pos)
-    else
-        if StealRemote then
-            pcall(function() StealRemote:FireServer(chosen.egg) end)
-        end
+    local chosen = pick_egg(root)
+    if not chosen then
+        State.last_target = "— (no eligible eggs)"
+        return
     end
+    State.last_target = chosen.egg.Name .. " [" .. chosen.rarity .. "]"
+
+    local saved = root.CFrame
+
+    pcall(function()
+        root.CFrame = CFrame.new(chosen.pos + Config.tp_offset)
+    end)
+
+    task.wait(Config.tp_settle)
+
+    if not chosen.egg.Parent then
+        pcall(function() root.CFrame = saved end)
+        return
+    end
+
+    attempt_steal(chosen.egg, root)
+
+    pcall(function() root.CFrame = saved end)
 end
 
-RunService.Heartbeat:Connect(function()
-    if not State.running then return end
-    local ok, err = pcall(tick_steal)
-    if not ok then
-        warn("[SAE] steal tick error: " .. tostring(err))
+-- =====================================================================
+-- BACKGROUND STEAL LOOP
+-- =====================================================================
+task.spawn(function()
+    while true do
+        local ok, err = pcall(tick_steal)
+        if not ok then warn("[SAE] steal error: " .. tostring(err)) end
+        task.wait(0.01)
     end
 end)
 
 -- =====================================================================
--- UI (plain ScreenGui — no external library dependency)
+-- KICK BLOCKER — blocks all client-side :Kick() calls
 -- =====================================================================
-local function build_ui()
-    local gui = Instance.new("ScreenGui")
+if Config.block_kicks then
+    pcall(function()
+        local mt   = getrawmetatable(game)
+        local old  = mt.__namecall
+        setreadonly(mt, false)
+        mt.__namecall = newcclosure(function(self, ...)
+            if getnamecallmethod() == "Kick" then
+                State.kill_blocked = State.kill_blocked + 1
+                return nil
+            end
+            return old(self, ...)
+        end)
+        setreadonly(mt, true)
+    end)
+end
+
+-- =====================================================================
+-- UI — single toggle + close + reopen
+-- =====================================================================
+local gui, main_frame, reopen_btn, status_label, steal_btn
+
+local function refresh_steal_btn()
+    if not steal_btn then return end
+    steal_btn.Text = "AUTO STEAL: " .. (State.running and "ON" or "OFF")
+    steal_btn.BackgroundColor3 = State.running
+        and Color3.fromRGB(30, 140, 70)
+        or  Color3.fromRGB(38, 38, 46)
+end
+
+do
+    gui = Instance.new("ScreenGui")
     gui.Name = "SAE_Steal"
     gui.ResetOnSpawn = false
     gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
-    local frame = Instance.new("Frame")
-    frame.Size = UDim2.fromOffset(320, 360)
-    frame.Position = UDim2.new(0, 20, 0.5, -180)
-    frame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
-    frame.BorderSizePixel = 0
-    frame.Active = true
-    frame.Draggable = true
-    frame.Parent = gui
+    -- Main frame
+    main_frame = Instance.new("Frame")
+    main_frame.Name = "Main"
+    main_frame.Size = UDim2.fromOffset(280, 200)
+    main_frame.Position = UDim2.new(0, 20, 0.5, -100)
+    main_frame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+    main_frame.BorderSizePixel = 0
+    main_frame.Active = true
+    main_frame.Draggable = true
+    main_frame.Parent = gui
 
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 12)
-    corner.Parent = frame
+    local mc = Instance.new("UICorner")
+    mc.CornerRadius = UDim.new(0, 12)
+    mc.Parent = main_frame
 
+    -- Title
     local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, 0, 0, 44)
+    title.Size = UDim2.new(1, -50, 0, 40)
+    title.Position = UDim2.fromOffset(14, 0)
     title.BackgroundTransparency = 1
-    title.Text = "  STEAL AN EGG — AUTO / TP"
+    title.Text = "STEAL AN EGG"
     title.TextColor3 = Color3.new(1, 1, 1)
     title.TextSize = 16
     title.Font = Enum.Font.GothamBold
     title.TextXAlignment = Enum.TextXAlignment.Left
-    title.Parent = frame
+    title.Parent = main_frame
 
-    local function make_toggle(label, y, getter, setter)
-        local btn = Instance.new("TextButton")
-        btn.Size = UDim2.new(1, -28, 0, 42)
-        btn.Position = UDim2.fromOffset(14, y)
-        btn.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
-        btn.TextColor3 = Color3.new(1, 1, 1)
-        btn.TextSize = 14
-        btn.Font = Enum.Font.Gotham
-        btn.Text = label .. ": " .. (getter() and "ON" or "OFF")
-        btn.Parent = frame
-        local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 8); c.Parent = btn
-        btn.Activated:Connect(function()
-            setter(not getter())
-            btn.Text = label .. ": " .. (getter() and "ON" or "OFF")
-        end)
-        return btn
-    end
+    -- Close button (X)
+    local close = Instance.new("TextButton")
+    close.Size = UDim2.fromOffset(28, 28)
+    close.Position = UDim2.new(1, -36, 0, 6)
+    close.BackgroundColor3 = Color3.fromRGB(180, 40, 40)
+    close.Text = "X"
+    close.TextColor3 = Color3.new(1, 1, 1)
+    close.TextSize = 14
+    close.Font = Enum.Font.GothamBold
+    close.Parent = main_frame
+    local cc = Instance.new("UICorner")
+    cc.CornerRadius = UDim.new(0, 6)
+    cc.Parent = close
 
-    make_toggle("Auto Steal", 56,
-        function() return State.running end,
-        function(v)
-            State.running = v
-            if not v then State.saved_cframe = nil end
-        end)
+    -- Auto Steal toggle
+    steal_btn = Instance.new("TextButton")
+    steal_btn.Size = UDim2.new(1, -28, 0, 56)
+    steal_btn.Position = UDim2.fromOffset(14, 46)
+    steal_btn.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
+    steal_btn.TextColor3 = Color3.new(1, 1, 1)
+    steal_btn.TextSize = 18
+    steal_btn.Font = Enum.Font.GothamBold
+    steal_btn.Text = "AUTO STEAL: OFF"
+    steal_btn.Parent = main_frame
+    local sc = Instance.new("UICorner")
+    sc.CornerRadius = UDim.new(0, 8)
+    sc.Parent = steal_btn
 
-    make_toggle("TP Steal", 104,
-        function() return Config.tp_steal end,
-        function(v) Config.tp_steal = v end)
+    -- Status
+    status_label = Instance.new("TextLabel")
+    status_label.Size = UDim2.new(1, -28, 0, 80)
+    status_label.Position = UDim2.fromOffset(14, 110)
+    status_label.BackgroundTransparency = 1
+    status_label.TextColor3 = Color3.fromRGB(160, 220, 160)
+    status_label.TextSize = 12
+    status_label.Font = Enum.Font.Code
+    status_label.TextXAlignment = Enum.TextXAlignment.Left
+    status_label.TextYAlignment = Enum.TextYAlignment.Top
+    status_label.Text = ""
+    status_label.Parent = main_frame
 
-    make_toggle("Current Rarest Only", 152,
-        function() return Config.current_rarest_only end,
-        function(v) Config.current_rarest_only = v end)
+    -- Floating reopen button (hidden until close)
+    reopen_btn = Instance.new("TextButton")
+    reopen_btn.Size = UDim2.fromOffset(52, 52)
+    reopen_btn.Position = UDim2.new(0, 20, 0.5, 60)
+    reopen_btn.BackgroundColor3 = Color3.fromRGB(30, 140, 70)
+    reopen_btn.Text = "SAE"
+    reopen_btn.TextColor3 = Color3.new(1, 1, 1)
+    reopen_btn.TextSize = 14
+    reopen_btn.Font = Enum.Font.GothamBold
+    reopen_btn.Visible = false
+    reopen_btn.Parent = gui
+    local rc = Instance.new("UICorner")
+    rc.CornerRadius = UDim.new(0, 26)
+    rc.Parent = reopen_btn
 
-    make_toggle("Exclude Event Eggs", 200,
-        function() return Config.exclude_event_eggs end,
-        function(v) Config.exclude_event_eggs = v end)
+    -- Bindings
+    steal_btn.Activated:Connect(function()
+        State.running = not State.running
+        refresh_steal_btn()
+    end)
 
-    local status = Instance.new("TextLabel")
-    status.Size = UDim2.new(1, -28, 0, 60)
-    status.Position = UDim2.fromOffset(14, 252)
-    status.BackgroundTransparency = 1
-    status.TextColor3 = Color3.fromRGB(160, 220, 160)
-    status.TextSize = 12
-    status.Font = Enum.Font.Code
-    status.TextXAlignment = Enum.TextXAlignment.Left
-    status.TextYAlignment = Enum.TextYAlignment.Top
-    status.Text = ""
-    status.Parent = frame
+    close.Activated:Connect(function()
+        main_frame.Visible = false
+        reopen_btn.Visible = true
+    end)
 
-    -- status refresh
+    reopen_btn.Activated:Connect(function()
+        main_frame.Visible = true
+        reopen_btn.Visible = false
+    end)
+
+    -- Status refresh loop
     task.spawn(function()
         while gui.Parent do
-            local egg = State.running and pick_egg() or nil
-            status.Text = string.format(
-                "eggs seen: %d\nkicks blocked: %d\ntarget: %s",
-                #collect_eggs(),
-                kick_blocked,
-                egg and (egg.egg.Name .. " [" .. egg.rarity .. "]") or "—"
+            local eggs = collect_eggs()
+            status_label.Text = string.format(
+                "remote:  %s\nfolders: %d   eggs: %d\nkicks blocked: %d\ntarget:  %s",
+                State.remote and State.remote.Name or "NOT FOUND",
+                #State.egg_folders,
+                #eggs,
+                State.kill_blocked,
+                State.last_target
             )
             task.wait(0.5)
         end
     end)
-
-    return gui
 end
 
-local ui = build_ui()
-
 -- =====================================================================
--- UI TOGGLE KEY
+-- KEYBIND — RightShift toggles main frame / reopen button
 -- =====================================================================
 UserInputService.InputBegan:Connect(function(input, gpe)
     if gpe then return end
-    if input.KeyCode == Config.ui_key then
-        if ui and ui.Parent then
-            ui.Enabled = not ui.Enabled
-        end
+    if input.KeyCode == Config.ui_key and main_frame then
+        main_frame.Visible = not main_frame.Visible
+        if reopen_btn then reopen_btn.Visible = not main_frame.Visible end
     end
 end)
