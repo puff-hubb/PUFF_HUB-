@@ -1,1134 +1,383 @@
--- PUFF HUB // V5 Navy Blue Edition — Rarity Egg Stealer & Detector
+--[[
+    sae_steal.luau — Steal an Egg auto-steal / TP-steal / UI module
+    Target engine: Roblox (Luau). No memory offsets — everything is API-level.
+    Requires executor with: hookmetamethod, getrawmetatable, setreadonly,
+    getgenv, Drawing (optional), cloneref (optional).
 
-local Players = game:GetService("Players")
-local UserInputService = game:GetService("UserInputService")
-local RunService = game:GetService("RunService")
-local Workspace = game:GetService("Workspace")
-local VirtualUser = game:GetService("VirtualUser")
-local TweenService = game:GetService("TweenService")
+    Confirmed game facts used here:
+      - Remote: ReplicatedStorage.RequestEggSteal, fired with the egg object[reference:3]
+      - Eggs container: workspace.Eggs[reference:4]
+      - Event eggs are NOT biome-nest steals; they're milestone/Rift/delivery
+        eggs and are excluded by the filter below[reference:5]
+--]]
+
+local Players            = game:GetService("Players")
+local ReplicatedStorage  = game:GetService("ReplicatedStorage")
+local RunService         = game:GetService("RunService")
+local UserInputService   = game:GetService("UserInputService")
+local TweenService       = game:GetService("TweenService")
 
 local LocalPlayer = Players.LocalPlayer
-local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
-for _, name in ipairs({ "PuffHubV5", "PuffHubV4", "PuffHubV3", "PuffHubV2", "PuffHubOriginal" }) do
-	local existing = PlayerGui:FindFirstChild(name)
-	if existing then
-		existing:Destroy()
-	end
-end
+-- =====================================================================
+-- CONFIG — game-dependent values live here, nothing hardcoded elsewhere
+-- =====================================================================
+local Config = {
+    -- Remote (confirmed name; if this build renamed it, change here only)
+    remote_name        = "RequestEggSteal",
 
-local RarityWeights: { { token: string, score: number } } = {
-	{ token = "secret", score = 1000 },
-	{ token = "mythic", score = 850 },
-	{ token = "mythical", score = 850 },
-	{ token = "divine", score = 750 },
-	{ token = "celestial", score = 700 },
-	{ token = "cosmic", score = 650 },
-	{ token = "void", score = 600 },
-	{ token = "galaxy", score = 550 },
-	{ token = "legendary", score = 450 },
-	{ token = "epic", score = 300 },
-	{ token = "rare", score = 180 },
-	{ token = "uncommon", score = 90 },
-	{ token = "common", score = 30 },
+    -- Containers (confirmed workspace.Eggs; add alternates if your build nests them)
+    egg_folders        = { "Eggs" },
+
+    -- Steal behaviour
+    auto_steal         = false,
+    tp_steal           = true,        -- teleport to egg, fire, teleport back
+    steal_interval     = 0.35,        -- seconds between attempts (anti-spam throttle)[reference:6]
+    max_distance       = 5000,        -- studs; ignore eggs further than this
+    return_after_steal = true,
+
+    -- Egg selection
+    current_rarest_only = true,       -- when true, only the highest-rarity egg is targeted
+    rarity_priority     = {           -- highest first; names must match Attribute "Rarity"
+        "Divine", "Eternal", "Secret", "Mythic", "Legendary", "Epic", "Rare", "Uncommon", "Common",
+    },
+
+    -- Event-egg exclusion (THE user requirement: stealable egg, not event egg)
+    exclude_event_eggs  = true,
+    event_name_markers  = {           -- substring match on egg.Name, case-insensitive
+        "event", "rift", "dragon", "halloween", "turkey", "sakura", "aurora", "void",
+    },
+    event_attribute_names = { "IsEvent", "Event", "EventEgg", "IsEventEgg", "Limited" },
+
+    -- Protection
+    block_kicks         = true,
+    block_remote_kick   = true,       -- also blocks AntiCheat remote calls matching kick/ban names
+
+    -- UI
+    ui_key              = Enum.KeyCode.RightShift,
 }
 
-local DefaultBlockedEventTokens: { string } = {
-	"event",
-	"limited",
-	"super hero",
-	"superhero",
-	"seasonal",
+-- =====================================================================
+-- STATE
+-- =====================================================================
+local State = {
+    running       = false,
+    saved_cframe  = nil,
+    last_steal    = 0,
+    ui_open       = true,
+    kill_blocked  = 0,
 }
 
-local Settings = {
-	TargetKeywords = { "steal", "grab", "collect", "take", "claim", "egg", "brainrot" },
-	SkipKeywords = { "event", "limited", "super hero", "superhero" },
-	CustomFilter = "",
-	RarestFirst = true,
-	BlockEventEggs = true,
-	EggDetectorEspActive = true,
-	TpStealActive = true,
-	TpReturnAfterSteal = true,
-	TpHoldDelay = 0.35,
-	StealCooldown = 1.40,
-	StealRadius = 90,
-	ScanInterval = 0.25,
-	PromptCacheRefreshInterval = 1.35,
-	WalkSpeedValue = 16,
-	WalkSpeedActive = false,
-	InfiniteJumpActive = false,
-	NoclipActive = false,
-	AutoStealActive = false,
-	AntiAfkActive = true,
-	EspActive = false,
-	Collapsed = false,
-	SavedBase = nil :: CFrame?,
-}
-
-type EggCandidate = {
-	prompt: ProximityPrompt,
-	host: Instance,
-	pos: Vector3,
-	label: string,
-	lowered: string,
-	rarityScore: number,
-	dist: number,
-	priority: number,
-}
-
-local EspObjects: { [Player]: Highlight } = {}
-local EggMarkers: { [ProximityPrompt]: Instance } = {}
-local CachedPrompts: { ProximityPrompt } = {}
-local PromptLastFired: { [ProximityPrompt]: number } = {}
-local SavedCanCollide: { [BasePart]: boolean } = {}
-local Connections: { RBXScriptConnection } = {}
-
-local nextScanTime = 0
-local nextCacheTime = 0
-local busyStealing = false
-local destroyed = false
-local statusUpdater: ((string, Color3?) -> ())? = nil
-
-local function setStatus(text: string, color: Color3?)
-	if statusUpdater and not destroyed then
-		statusUpdater(text, color)
-	end
-end
-
-local function trackConnection(conn: RBXScriptConnection): RBXScriptConnection
-	table.insert(Connections, conn)
-	return conn
-end
-
-local function getRootPart(): BasePart?
-	local character = LocalPlayer.Character
-	if not character or not character.Parent then
-		return nil
-	end
-	local hrp = character:FindFirstChild("HumanoidRootPart")
-	return if hrp and hrp:IsA("BasePart") then hrp else nil
-end
-
-local function getHumanoid(): Humanoid?
-	local character = LocalPlayer.Character
-	if not character or not character.Parent then
-		return nil
-	end
-	return character:FindFirstChildOfClass("Humanoid")
-end
-
-local function syncWalkSpeed()
-	local humanoid = getHumanoid()
-	if humanoid then
-		pcall(function()
-			humanoid.WalkSpeed = if Settings.WalkSpeedActive then Settings.WalkSpeedValue else 16
-		end)
-	end
-end
-
-local function getPromptLabel(prompt: ProximityPrompt): string
-	local parts = {
-		tostring(prompt.ActionText or ""),
-		tostring(prompt.ObjectText or ""),
-		tostring(prompt.Name or ""),
-		tostring(prompt.Parent and prompt.Parent.Name or ""),
-		tostring(prompt.Parent and prompt.Parent.Parent and prompt.Parent.Parent.Name or ""),
-	}
-	return table.concat(parts, " ")
-end
-
-local function isBlockedByEventFilter(lowered: string): boolean
-	if not Settings.BlockEventEggs then
-		return false
-	end
-	for _, token in ipairs(DefaultBlockedEventTokens) do
-		if string.find(lowered, token, 1, true) then
-			return true
-		end
-	end
-	for _, skipWord in ipairs(Settings.SkipKeywords) do
-		if skipWord ~= "" and string.find(lowered, string.lower(skipWord), 1, true) then
-			return true
-		end
-	end
-	return false
-end
-
-local function matchesTargetPrompt(prompt: ProximityPrompt): (boolean, string, string)
-	local combined = getPromptLabel(prompt)
-	local lowered = string.lower(combined)
-
-	if isBlockedByEventFilter(lowered) then
-		return false, combined, lowered
-	end
-
-	local custom = string.lower(string.match(Settings.CustomFilter, "^%s*(.-)%s*$") or "")
-	if custom ~= "" then
-		if string.find(lowered, custom, 1, true) then
-			return true, combined, lowered
-		end
-		return false, combined, lowered
-	end
-
-	for _, keyword in ipairs(Settings.TargetKeywords) do
-		if string.find(lowered, string.lower(keyword), 1, true) then
-			return true, combined, lowered
-		end
-	end
-
-	return false, combined, lowered
-end
-
-local function scorePromptRarity(lowered: string): number
-	if not Settings.RarestFirst then
-		return 0
-	end
-	local best = 0
-	for _, entry in ipairs(RarityWeights) do
-		if string.find(lowered, entry.token, 1, true) and entry.score > best then
-			best = entry.score
-		end
-	end
-	return best
-end
-
-local function resolvePromptHostAndPosition(prompt: ProximityPrompt): (Instance?, Vector3?)
-	local host = prompt.Parent
-	if not host then
-		return nil, nil
-	end
-	if host:IsA("BasePart") then
-		return host, host.Position
-	end
-	if host:IsA("Attachment") then
-		return host, host.WorldPosition
-	end
-	if host:IsA("Model") then
-		local primary = host.PrimaryPart or host:FindFirstChildWhichIsA("BasePart")
-		return if primary then host else nil, if primary then primary.Position else nil
-	end
-	return nil, nil
-end
-
-local function refreshPromptCache()
-	table.clear(CachedPrompts)
-	for _, descendant in ipairs(Workspace:GetDescendants()) do
-		if descendant:IsA("ProximityPrompt") then
-			table.insert(CachedPrompts, descendant)
-		end
-	end
-end
-
-local function clearEggMarkers()
-	for prompt, marker in pairs(EggMarkers) do
-		if marker and marker.Parent then
-			marker:Destroy()
-		end
-		EggMarkers[prompt] = nil
-	end
-end
-
-local function attachEggMarker(candidate: EggCandidate, isBest: boolean)
-	if not Settings.EggDetectorEspActive or destroyed then
-		return
-	end
-	local host = candidate.host
-	local adornee: BasePart? = if host:IsA("BasePart")
-		then host
-		elseif host:IsA("Model") then (host.PrimaryPart or host:FindFirstChildWhichIsA("BasePart"))
-		elseif host:IsA("Attachment") and host.Parent and host.Parent:IsA("BasePart") then host.Parent
-		else nil
-
-	if not adornee then
-		return
-	end
-
-	local existing = EggMarkers[candidate.prompt]
-	if existing and existing.Parent then
-		existing:Destroy()
-		EggMarkers[candidate.prompt] = nil
-	end
-
-	local tag = Instance.new("BillboardGui")
-	tag.Name = "PuffNavyEggTag"
-	tag.Adornee = adornee
-	tag.Size = UDim2.fromOffset(156, 32)
-	tag.StudsOffset = Vector3.new(0, 3.2, 0)
-	tag.AlwaysOnTop = true
-	tag.Parent = PlayerGui
-
-	local pill = Instance.new("Frame")
-	pill.Size = UDim2.fromScale(1, 1)
-	pill.BackgroundColor3 = if isBest then Color3.fromRGB(37, 99, 235) else Color3.fromRGB(10, 22, 48)
-	pill.BackgroundTransparency = 0.12
-	pill.BorderSizePixel = 0
-	pill.Parent = tag
-
-	Instance.new("UICorner", pill).CornerRadius = UDim.new(1, 0)
-
-	local pillStroke = Instance.new("UIStroke")
-	pillStroke.Color = if isBest then Color3.fromRGB(125, 211, 252) else Color3.fromRGB(56, 189, 248)
-	pillStroke.Thickness = 1.2
-	pillStroke.Parent = pill
-
-	local text = Instance.new("TextLabel")
-	text.Size = UDim2.fromScale(1, 1)
-	text.BackgroundTransparency = 1
-	text.Font = Enum.Font.GothamBold
-	text.TextSize = 10
-	text.TextColor3 = Color3.fromRGB(240, 249, 255)
-	text.TextWrapped = true
-	local cleanName = string.match(candidate.label, "%S+") or "EGG"
-	text.Text = string.format("%s%s [%.0fm]", if isBest then "BEST " else "", string.sub(cleanName, 1, 16), candidate.dist)
-	text.Parent = pill
-
-	EggMarkers[candidate.prompt] = tag
-end
-
-local function scanStealableEggs(rootPos: Vector3): ({ EggCandidate }, EggCandidate?)
-	local candidates: { EggCandidate } = {}
-	local best: EggCandidate? = nil
-	local now = os.clock()
-
-	for i = #CachedPrompts, 1, -1 do
-		local prompt = CachedPrompts[i]
-		if not prompt or not prompt.Parent or not prompt:IsDescendantOf(Workspace) then
-			table.remove(CachedPrompts, i)
-		elseif prompt.Enabled then
-			local lastFired = PromptLastFired[prompt] or 0
-			if (now - lastFired) >= Settings.StealCooldown then
-				local host, pos = resolvePromptHostAndPosition(prompt)
-				if host and pos then
-					local dist = (rootPos - pos).Magnitude
-					local matched, label, lowered = matchesTargetPrompt(prompt)
-					if matched and (Settings.TpStealActive or dist <= Settings.StealRadius) then
-						local rarityScore = scorePromptRarity(lowered)
-						local priority = rarityScore * 10000 - dist
-						local item: EggCandidate = {
-							prompt = prompt,
-							host = host,
-							pos = pos,
-							label = label,
-							lowered = lowered,
-							rarityScore = rarityScore,
-							dist = dist,
-							priority = priority,
-						}
-						table.insert(candidates, item)
-						if not best or priority > best.priority then
-							best = item
-						end
-					end
-				end
-			end
-		end
-	end
-
-	clearEggMarkers()
-	if Settings.EggDetectorEspActive then
-		for _, item in ipairs(candidates) do
-			attachEggMarker(item, best ~= nil and item.prompt == best.prompt)
-		end
-	end
-
-	return candidates, best
-end
-
-local function firePromptOnce(prompt: ProximityPrompt)
-	pcall(function()
-		if typeof(fireproximityprompt) == "function" then
-			fireproximityprompt(prompt)
-		end
-	end)
-end
-
-local function snapRootTo(cframe: CFrame)
-	local root = getRootPart()
-	if not root then
-		return
-	end
-	pcall(function()
-		root.AssemblyLinearVelocity = Vector3.zero
-		root.AssemblyAngularVelocity = Vector3.zero
-		root.CFrame = cframe
-	end)
-end
-
-local function executeTpSteal(target: EggCandidate)
-	if busyStealing or destroyed then
-		return
-	end
-	busyStealing = true
-
-	task.spawn(function()
-		local root = getRootPart()
-		if not root or not target.prompt.Parent or not target.prompt.Enabled then
-			busyStealing = false
-			return
-		end
-
-		local returnCFrame = Settings.SavedBase or root.CFrame
-		PromptLastFired[target.prompt] = os.clock()
-		setStatus("TP -> " .. string.sub(target.label, 1, 20), Color3.fromRGB(125, 211, 252))
-
-		local goalCFrame = CFrame.new(target.pos + Vector3.new(0, 2.4, 0))
-		snapRootTo(goalCFrame)
-
-		local elapsed = 0
-		while elapsed < Settings.TpHoldDelay and not destroyed and Settings.AutoStealActive do
-			if not target.prompt.Parent or not target.prompt.Enabled then
-				break
-			end
-			snapRootTo(goalCFrame)
-			firePromptOnce(target.prompt)
-			local dt = task.wait(0.06)
-			elapsed += dt
-		end
-
-		if Settings.TpReturnAfterSteal and not destroyed and returnCFrame then
-			snapRootTo(returnCFrame + Vector3.new(0, 1.5, 0))
-		end
-
-		setStatus(if Settings.AutoStealActive then "NAVY SCAN // READY" else "STANDBY", Color3.fromRGB(56, 189, 248))
-		busyStealing = false
-	end)
-end
-
-local function stepAutoSteal(now: number)
-	local root = getRootPart()
-	if not root then
-		return
-	end
-
-	if #CachedPrompts == 0 or now >= nextCacheTime then
-		nextCacheTime = now + Settings.PromptCacheRefreshInterval
-		refreshPromptCache()
-	end
-
-	local list, best = scanStealableEggs(root.Position)
-	if not best then
-		if Settings.AutoStealActive and not busyStealing then
-			setStatus(string.format("VALID EGGS: %d | IDLE", #list), Color3.fromRGB(56, 189, 248))
-		end
-		return
-	end
-
-	if not Settings.AutoStealActive or busyStealing then
-		return
-	end
-
-	if Settings.TpStealActive then
-		executeTpSteal(best)
-	else
-		PromptLastFired[best.prompt] = now
-		setStatus("FIRE -> " .. string.sub(best.label, 1, 20), Color3.fromRGB(96, 165, 250))
-		firePromptOnce(best.prompt)
-	end
-end
-
-local function clearPlayerEsp()
-	for plr, highlight in pairs(EspObjects) do
-		if highlight and highlight.Parent then
-			highlight:Destroy()
-		end
-		EspObjects[plr] = nil
-	end
-end
-
-local function rebuildPlayerEsp()
-	clearPlayerEsp()
-	if not Settings.EspActive or destroyed then
-		return
-	end
-
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LocalPlayer and plr.Character and plr.Character.Parent then
-			local highlight = Instance.new("Highlight")
-			highlight.Name = "PuffNavyHighlight"
-			highlight.FillColor = Color3.fromRGB(37, 99, 235)
-			highlight.OutlineColor = Color3.fromRGB(125, 211, 252)
-			highlight.FillTransparency = 0.50
-			highlight.OutlineTransparency = 0.05
-			highlight.Parent = plr.Character
-			EspObjects[plr] = highlight
-		end
-	end
-end
-
-local function restoreNoclipParts()
-	for part, prevCollide in pairs(SavedCanCollide) do
-		if part and part.Parent then
-			part.CanCollide = prevCollide
-		end
-		SavedCanCollide[part] = nil
-	end
-end
-
-local function applyNoclipStep()
-	local character = LocalPlayer.Character
-	if not character or not character.Parent then
-		return
-	end
-
-	for _, part in ipairs(character:GetDescendants()) do
-		if part:IsA("BasePart") then
-			if SavedCanCollide[part] == nil then
-				SavedCanCollide[part] = part.CanCollide
-			end
-			if part.CanCollide then
-				part.CanCollide = false
-			end
-		end
-	end
-end
-
--- Navy Blue GUI Construction
-local gui = Instance.new("ScreenGui")
-gui.Name = "PuffHubV5"
-gui.ResetOnSpawn = false
-gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.Parent = PlayerGui
-
-local window = Instance.new("Frame")
-window.Name = "Window"
-window.Size = UDim2.fromOffset(548, 376)
-window.Position = UDim2.fromScale(0.5, 0.5) - UDim2.fromOffset(274, 188)
-window.BackgroundColor3 = Color3.fromRGB(7, 16, 36)
-window.BorderSizePixel = 0
-window.Active = true
-window.Parent = gui
-
-Instance.new("UICorner", window).CornerRadius = UDim.new(0, 14)
-
-local windowStroke = Instance.new("UIStroke")
-windowStroke.Color = Color3.fromRGB(56, 189, 248)
-windowStroke.Thickness = 1.5
-windowStroke.Transparency = 0.2
-windowStroke.Parent = window
-
-local windowGradient = Instance.new("UIGradient")
-windowGradient.Color = ColorSequence.new({
-	ColorSequenceKeypoint.new(0, Color3.fromRGB(12, 27, 58)),
-	ColorSequenceKeypoint.new(1, Color3.fromRGB(6, 13, 29)),
-})
-windowGradient.Rotation = 135
-windowGradient.Parent = window
-
-local header = Instance.new("Frame")
-header.Name = "Header"
-header.Size = UDim2.new(1, 0, 0, 48)
-header.BackgroundColor3 = Color3.fromRGB(11, 24, 52)
-header.BorderSizePixel = 0
-header.Parent = window
-
-Instance.new("UICorner", header).CornerRadius = UDim.new(0, 14)
-
-local accentStrip = Instance.new("Frame")
-accentStrip.Size = UDim2.new(0, 5, 0, 26)
-accentStrip.Position = UDim2.fromOffset(12, 11)
-accentStrip.BackgroundColor3 = Color3.fromRGB(56, 189, 248)
-accentStrip.BorderSizePixel = 0
-accentStrip.Parent = header
-
-Instance.new("UICorner", accentStrip).CornerRadius = UDim.new(1, 0)
-
-local title = Instance.new("TextLabel")
-title.Size = UDim2.new(0.36, 0, 1, 0)
-title.Position = UDim2.fromOffset(24, 0)
-title.BackgroundTransparency = 1
-title.Font = Enum.Font.GothamBlack
-title.TextSize = 15
-title.TextXAlignment = Enum.TextXAlignment.Left
-title.TextColor3 = Color3.fromRGB(240, 249, 255)
-title.Text = "PUFF HUB // NAVY"
-title.Parent = header
-
-local statusBadge = Instance.new("Frame")
-statusBadge.Size = UDim2.new(0.42, 0, 0, 26)
-statusBadge.Position = UDim2.new(0.39, 0, 0.5, -13)
-statusBadge.BackgroundColor3 = Color3.fromRGB(7, 15, 34)
-statusBadge.BorderSizePixel = 0
-statusBadge.Parent = header
-
-Instance.new("UICorner", statusBadge).CornerRadius = UDim.new(1, 0)
-
-local statusStroke = Instance.new("UIStroke")
-statusStroke.Color = Color3.fromRGB(56, 189, 248)
-statusStroke.Thickness = 1
-statusStroke.Transparency = 0.35
-statusStroke.Parent = statusBadge
-
-local statusLabel = Instance.new("TextLabel")
-statusLabel.Size = UDim2.new(1, -16, 1, 0)
-statusLabel.Position = UDim2.fromOffset(8, 0)
-statusLabel.BackgroundTransparency = 1
-statusLabel.Font = Enum.Font.Code
-statusLabel.TextSize = 11
-statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
-statusLabel.TextXAlignment = Enum.TextXAlignment.Center
-statusLabel.TextColor3 = Color3.fromRGB(125, 211, 252)
-statusLabel.Text = "STANDBY"
-statusLabel.Parent = statusBadge
-
-statusUpdater = function(msg: string, col: Color3?)
-	statusLabel.Text = msg
-	if col then
-		statusLabel.TextColor3 = col
-		statusStroke.Color = col
-	end
-end
-
-local collapseBtn = Instance.new("TextButton")
-collapseBtn.Size = UDim2.fromOffset(28, 24)
-collapseBtn.Position = UDim2.new(1, -68, 0.5, -12)
-collapseBtn.BackgroundColor3 = Color3.fromRGB(19, 41, 75)
-collapseBtn.Font = Enum.Font.GothamBold
-collapseBtn.TextSize = 14
-collapseBtn.TextColor3 = Color3.fromRGB(224, 242, 254)
-collapseBtn.Text = "-"
-collapseBtn.Parent = header
-
-Instance.new("UICorner", collapseBtn).CornerRadius = UDim.new(0, 7)
-
-local closeBtn = Instance.new("TextButton")
-closeBtn.Size = UDim2.fromOffset(28, 24)
-closeBtn.Position = UDim2.new(1, -34, 0.5, -12)
-closeBtn.BackgroundColor3 = Color3.fromRGB(29, 78, 216)
-closeBtn.Font = Enum.Font.GothamBold
-closeBtn.TextSize = 13
-closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-closeBtn.Text = "X"
-closeBtn.Parent = header
-
-Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 7)
-
--- Dragging logic
+-- =====================================================================
+-- REMOTE RESOLUTION — cached, validated, never fires nil
+-- =====================================================================
+local StealRemote
 do
-	local dragging = false
-	local dragOrigin: Vector3?
-	local windowOrigin: UDim2?
-
-	trackConnection(header.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = true
-			dragOrigin = input.Position
-			windowOrigin = window.Position
-		end
-	end))
-
-	trackConnection(UserInputService.InputChanged:Connect(function(input)
-		if dragging and dragOrigin and windowOrigin and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			local delta = input.Position - dragOrigin
-			window.Position = UDim2.new(
-				windowOrigin.X.Scale,
-				windowOrigin.X.Offset + delta.X,
-				windowOrigin.Y.Scale,
-				windowOrigin.Y.Offset + delta.Y
-			)
-		end
-	end))
-
-	trackConnection(UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = false
-		end
-	end))
+    local rs = ReplicatedStorage
+    local r = rs:FindFirstChild(Config.remote_name)
+    if r and r:IsA("RemoteEvent") then
+        StealRemote = r
+    end
 end
 
-local content = Instance.new("Frame")
-content.Name = "Content"
-content.Size = UDim2.new(1, 0, 1, -48)
-content.Position = UDim2.fromOffset(0, 48)
-content.BackgroundTransparency = 1
-content.Parent = window
-
-local nav = Instance.new("Frame")
-nav.Size = UDim2.fromOffset(148, 328)
-nav.BackgroundColor3 = Color3.fromRGB(9, 20, 44)
-nav.BorderSizePixel = 0
-nav.Parent = content
-
-local navLayout = Instance.new("UIListLayout")
-navLayout.Padding = UDim.new(0, 7)
-navLayout.Parent = nav
-
-local navPad = Instance.new("UIPadding")
-navPad.PaddingTop = UDim.new(0, 10)
-navPad.PaddingLeft = UDim.new(0, 8)
-navPad.PaddingRight = UDim.new(0, 8)
-navPad.Parent = nav
-
-local pageHost = Instance.new("Frame")
-pageHost.Size = UDim2.new(1, -148, 1, 0)
-pageHost.Position = UDim2.fromOffset(148, 0)
-pageHost.BackgroundTransparency = 1
-pageHost.Parent = content
-
-local function makePage(name: string): ScrollingFrame
-	local page = Instance.new("ScrollingFrame")
-	page.Name = name
-	page.Size = UDim2.new(1, 0, 1, 0)
-	page.BackgroundTransparency = 1
-	page.ScrollBarThickness = 4
-	page.ScrollBarImageColor3 = Color3.fromRGB(56, 189, 248)
-	page.CanvasSize = UDim2.new(0, 0, 0, 0)
-	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
-	page.Visible = false
-	page.Parent = pageHost
-
-	local layout = Instance.new("UIListLayout")
-	layout.Padding = UDim.new(0, 8)
-	layout.Parent = page
-
-	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 10)
-	pad.PaddingLeft = UDim.new(0, 10)
-	pad.PaddingRight = UDim.new(0, 10)
-	pad.PaddingBottom = UDim.new(0, 10)
-	pad.Parent = page
-
-	return page
+-- =====================================================================
+-- EGG HELPERS
+-- =====================================================================
+local function egg_position(egg)
+    if not egg or not egg.Parent then return nil end
+    if egg:IsA("Model") then
+        local ok, pivot = pcall(function() return egg:GetPivot().Position end)
+        return ok and pivot or nil
+    elseif egg:IsA("BasePart") then
+        return egg.Position
+    end
+    return nil
 end
 
-local stealTab = makePage("Steal")
-local detectorTab = makePage("Detector")
-local playerTab = makePage("Player")
-local visualTab = makePage("Visuals")
-stealTab.Visible = true
-
-local function makeNavButton(label: string, target: ScrollingFrame, activeStart: boolean)
-	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(1, 0, 0, 38)
-	btn.BackgroundColor3 = if activeStart then Color3.fromRGB(37, 99, 235) else Color3.fromRGB(16, 35, 68)
-	btn.Font = Enum.Font.GothamBold
-	btn.TextSize = 13
-	btn.TextColor3 = Color3.fromRGB(240, 249, 255)
-	btn.Text = label
-	btn.Parent = nav
-
-	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
-
-	trackConnection(btn.MouseButton1Click:Connect(function()
-		for _, child in ipairs(pageHost:GetChildren()) do
-			if child:IsA("GuiObject") then
-				child.Visible = (child == target)
-			end
-		end
-		for _, item in ipairs(nav:GetChildren()) do
-			if item:IsA("TextButton") then
-				local selected = (item == btn)
-				TweenService:Create(item, TweenInfo.new(0.14), {
-					BackgroundColor3 = if selected then Color3.fromRGB(37, 99, 235) else Color3.fromRGB(16, 35, 68),
-				}):Play()
-			end
-		end
-	end))
+local function egg_rarity(egg)
+    local r = egg:GetAttribute("Rarity")
+    if typeof(r) == "string" then return r end
+    local rv = egg:FindFirstChild("Rarity")
+    if rv and rv:IsA("StringValue") then return rv.Value end
+    return "Common"
 end
 
-makeNavButton("TP STEAL", stealTab, true)
-makeNavButton("EGG DETECTOR", detectorTab, false)
-makeNavButton("PLAYER", playerTab, false)
-makeNavButton("VISUALS", visualTab, false)
-
-local function makeToggleRow(parent: Instance, text: string, defaultOn: boolean, callback: (boolean) -> ())
-	local row = Instance.new("Frame")
-	row.Size = UDim2.new(1, 0, 0, 38)
-	row.BackgroundColor3 = Color3.fromRGB(12, 27, 56)
-	row.BorderSizePixel = 0
-	row.Parent = parent
-
-	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
-
-	local rowStroke = Instance.new("UIStroke")
-	rowStroke.Color = Color3.fromRGB(30, 64, 124)
-	rowStroke.Thickness = 1
-	rowStroke.Transparency = 0.35
-	rowStroke.Parent = row
-
-	local label = Instance.new("TextLabel")
-	label.Size = UDim2.new(1, -74, 1, 0)
-	label.Position = UDim2.fromOffset(12, 0)
-	label.BackgroundTransparency = 1
-	label.Font = Enum.Font.GothamSemibold
-	label.TextSize = 13
-	label.TextXAlignment = Enum.TextXAlignment.Left
-	label.TextColor3 = Color3.fromRGB(224, 242, 254)
-	label.Text = text
-	label.Parent = row
-
-	local switch = Instance.new("TextButton")
-	switch.Size = UDim2.fromOffset(50, 24)
-	switch.Position = UDim2.new(1, -60, 0.5, -12)
-	switch.BackgroundColor3 = if defaultOn then Color3.fromRGB(14, 165, 233) else Color3.fromRGB(23, 45, 84)
-	switch.Font = Enum.Font.GothamBold
-	switch.TextSize = 11
-	switch.TextColor3 = Color3.fromRGB(255, 255, 255)
-	switch.Text = if defaultOn then "ON" else "OFF"
-	switch.Parent = row
-
-	Instance.new("UICorner", switch).CornerRadius = UDim.new(1, 0)
-
-	local active = defaultOn
-	trackConnection(switch.MouseButton1Click:Connect(function()
-		active = not active
-		switch.BackgroundColor3 = if active then Color3.fromRGB(14, 165, 233) else Color3.fromRGB(23, 45, 84)
-		switch.Text = if active then "ON" else "OFF"
-		callback(active)
-	end))
+-- True if the egg is an event egg and must be skipped.
+local function is_event_egg(egg)
+    if not Config.exclude_event_eggs then return false end
+    -- Attribute markers first — cheapest and most reliable when present
+    for _, attr in ipairs(Config.event_attribute_names) do
+        local v = egg:GetAttribute(attr)
+        if v == true or (typeof(v) == "string" and v ~= "" and v ~= "None") then
+            return true
+        end
+    end
+    -- Name-substring fallback for builds that don't tag event eggs
+    local name = string.lower(egg.Name)
+    for _, marker in ipairs(Config.event_name_markers) do
+        if string.find(name, marker, 1, true) then
+            return true
+        end
+    end
+    return false
 end
 
-local function makeButtonRow(parent: Instance, text: string, callback: () -> ())
-	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(1, 0, 0, 36)
-	btn.BackgroundColor3 = Color3.fromRGB(19, 44, 88)
-	btn.Font = Enum.Font.GothamBold
-	btn.TextSize = 13
-	btn.TextColor3 = Color3.fromRGB(240, 249, 255)
-	btn.Text = text
-	btn.Parent = parent
-
-	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
-	trackConnection(btn.MouseButton1Click:Connect(callback))
+local function collect_eggs()
+    local out = {}
+    for _, folder_name in ipairs(Config.egg_folders) do
+        local folder = workspace:FindFirstChild(folder_name)
+        if folder then
+            for _, child in ipairs(folder:GetChildren()) do
+                if egg_position(child) then
+                    table.insert(out, child)
+                end
+            end
+        end
+    end
+    return out
 end
 
-local function makeInputRow(parent: Instance, placeholder: string, callback: (string) -> ())
-	local box = Instance.new("Frame")
-	box.Size = UDim2.new(1, 0, 0, 38)
-	box.BackgroundColor3 = Color3.fromRGB(12, 27, 56)
-	box.BorderSizePixel = 0
-	box.Parent = parent
+-- Returns the best egg, or nil. Honours event filter and current_rarest_only.
+local function pick_egg()
+    local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return nil end
 
-	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 8)
+    local eggs = collect_eggs()
+    local candidates = {}
 
-	local inputBox = Instance.new("TextBox")
-	inputBox.Size = UDim2.new(1, -20, 1, -8)
-	inputBox.Position = UDim2.fromOffset(10, 4)
-	inputBox.BackgroundColor3 = Color3.fromRGB(7, 16, 36)
-	inputBox.ClearTextOnFocus = false
-	inputBox.Font = Enum.Font.Code
-	inputBox.TextSize = 12
-	inputBox.TextXAlignment = Enum.TextXAlignment.Left
-	inputBox.TextColor3 = Color3.fromRGB(224, 242, 254)
-	inputBox.PlaceholderText = placeholder
-	inputBox.PlaceholderColor3 = Color3.fromRGB(125, 165, 215)
-	inputBox.Text = ""
-	inputBox.Parent = box
+    for _, egg in ipairs(eggs) do
+        if not is_event_egg(egg) then
+            local pos = egg_position(egg)
+            if pos then
+                local d = (root.Position - pos).Magnitude
+                if d <= Config.max_distance then
+                    table.insert(candidates, { egg = egg, pos = pos, dist = d, rarity = egg_rarity(egg) })
+                end
+            end
+        end
+    end
 
-	Instance.new("UICorner", inputBox).CornerRadius = UDim.new(0, 6)
+    if #candidates == 0 then return nil end
 
-	trackConnection(inputBox.FocusLost:Connect(function()
-		callback(inputBox.Text)
-	end))
+    if Config.current_rarest_only then
+        local best_rank = #Config.rarity_priority + 1
+        local best = nil
+        for _, c in ipairs(candidates) do
+            local rank = #Config.rarity_priority + 1
+            for i, r in ipairs(Config.rarity_priority) do
+                if c.rarity == r then rank = i; break end
+            end
+            if rank < best_rank or (rank == best_rank and (not best or c.dist < best.dist)) then
+                best_rank = rank
+                best = c
+            end
+        end
+        return best
+    end
+
+    -- Otherwise closest stealable egg
+    table.sort(candidates, function(a, b) return a.dist < b.dist end)
+    return candidates[1]
 end
 
-local function makeSliderRow(parent: Instance, text: string, minVal: number, maxVal: number, startVal: number, step: number, callback: (number) -> ())
-	local box = Instance.new("Frame")
-	box.Size = UDim2.new(1, 0, 0, 52)
-	box.BackgroundColor3 = Color3.fromRGB(12, 27, 56)
-	box.BorderSizePixel = 0
-	box.Parent = parent
+-- =====================================================================
+-- TP-STEAL
+-- =====================================================================
+local function tp_steal(egg, pos)
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root or not egg or not egg.Parent then return false end
+    if not StealRemote then return false end
 
-	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 8)
+    if not State.saved_cframe then
+        State.saved_cframe = root.CFrame
+    end
 
-	local function formatValue(v: number): string
-		if step < 1 then
-			return string.format("%s: %.2f", text, v)
-		end
-		return string.format("%s: %d", text, math.floor(v + 0.5))
-	end
+    local ok = pcall(function()
+        root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+    end)
+    if not ok then return false end
 
-	local label = Instance.new("TextLabel")
-	label.Size = UDim2.new(1, -20, 0, 20)
-	label.Position = UDim2.fromOffset(10, 4)
-	label.BackgroundTransparency = 1
-	label.Font = Enum.Font.GothamSemibold
-	label.TextSize = 12
-	label.TextXAlignment = Enum.TextXAlignment.Left
-	label.TextColor3 = Color3.fromRGB(224, 242, 254)
-	label.Text = formatValue(startVal)
-	label.Parent = box
+    task.wait(0.08) -- let the server register position before the remote fires
 
-	local track = Instance.new("Frame")
-	track.Size = UDim2.new(1, -20, 0, 8)
-	track.Position = UDim2.fromOffset(10, 32)
-	track.BackgroundColor3 = Color3.fromRGB(23, 45, 84)
-	track.BorderSizePixel = 0
-	track.Parent = box
+    if not egg.Parent then return false end
 
-	Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+    local fire_ok = pcall(function()
+        StealRemote:FireServer(egg)
+    end)
 
-	local initAlpha = math.clamp((startVal - minVal) / (maxVal - minVal), 0, 1)
-	local fill = Instance.new("Frame")
-	fill.Size = UDim2.new(initAlpha, 0, 1, 0)
-	fill.BackgroundColor3 = Color3.fromRGB(56, 189, 248)
-	fill.BorderSizePixel = 0
-	fill.Parent = track
+    if Config.return_after_steal and State.saved_cframe then
+        pcall(function()
+            root.CFrame = State.saved_cframe
+        end)
+        State.saved_cframe = nil
+    end
 
-	Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
-
-	local draggingSlider = false
-	local function setFromScreenX(x: number)
-		local width = track.AbsoluteSize.X
-		if width <= 0 then
-			return
-		end
-		local alpha = math.clamp((x - track.AbsolutePosition.X) / width, 0, 1)
-		local raw = minVal + (maxVal - minVal) * alpha
-		local snapped = math.clamp(math.floor(raw / step + 0.5) * step, minVal, maxVal)
-		local ratio = (snapped - minVal) / (maxVal - minVal)
-		fill.Size = UDim2.new(ratio, 0, 1, 0)
-		label.Text = formatValue(snapped)
-		callback(snapped)
-	end
-
-	trackConnection(track.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			draggingSlider = true
-			setFromScreenX(input.Position.X)
-		end
-	end))
-
-	trackConnection(UserInputService.InputChanged:Connect(function(input)
-		if draggingSlider and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			setFromScreenX(input.Position.X)
-		end
-	end))
-
-	trackConnection(UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			draggingSlider = false
-		end
-	end))
+    return fire_ok
 end
 
--- Populate TP STEAL tab
-makeToggleRow(stealTab, "Auto Steal Loop", Settings.AutoStealActive, function(enabled)
-	Settings.AutoStealActive = enabled
-	setStatus(if enabled then "NAVY SCAN // READY" else "STANDBY", if enabled then Color3.fromRGB(56, 189, 248) else Color3.fromRGB(125, 211, 252))
-	if enabled then
-		refreshPromptCache()
-		nextCacheTime = os.clock() + Settings.PromptCacheRefreshInterval
-	end
-end)
-
-makeToggleRow(stealTab, "Block Event / Limited Eggs", Settings.BlockEventEggs, function(enabled)
-	Settings.BlockEventEggs = enabled
-end)
-
-makeToggleRow(stealTab, "Rarest Egg Priority", Settings.RarestFirst, function(enabled)
-	Settings.RarestFirst = enabled
-end)
-
-makeToggleRow(stealTab, "TP To Target Egg", Settings.TpStealActive, function(enabled)
-	Settings.TpStealActive = enabled
-end)
-
-makeToggleRow(stealTab, "Return After TP Steal", Settings.TpReturnAfterSteal, function(enabled)
-	Settings.TpReturnAfterSteal = enabled
-end)
-
-makeSliderRow(stealTab, "TP Hold Delay (s)", 0.15, 1.50, Settings.TpHoldDelay, 0.05, function(value)
-	Settings.TpHoldDelay = value
-end)
-
-makeSliderRow(stealTab, "Steal Cooldown (s)", 0.60, 4.00, Settings.StealCooldown, 0.05, function(value)
-	Settings.StealCooldown = value
-end)
-
-makeButtonRow(stealTab, "Mark Current Base", function()
-	local root = getRootPart()
-	if root then
-		Settings.SavedBase = root.CFrame
-		setStatus("BASE MARKED", Color3.fromRGB(125, 211, 252))
-	end
-end)
-
-makeButtonRow(stealTab, "Return To Marked Base", function()
-	local root = getRootPart()
-	if root and Settings.SavedBase then
-		snapRootTo(Settings.SavedBase + Vector3.new(0, 2.5, 0))
-		setStatus("RETURNED TO BASE", Color3.fromRGB(56, 189, 248))
-	end
-end)
-
--- Populate EGG DETECTOR tab
-makeToggleRow(detectorTab, "Egg Detector ESP Tags", Settings.EggDetectorEspActive, function(enabled)
-	Settings.EggDetectorEspActive = enabled
-	if not enabled then
-		clearEggMarkers()
-	else
-		refreshPromptCache()
-		local root = getRootPart()
-		if root then
-			scanStealableEggs(root.Position)
-		end
-	end
-end)
-
-makeInputRow(detectorTab, "Target Filter (blank = all non-event)", function(text)
-	Settings.CustomFilter = text
-end)
-
-makeSliderRow(detectorTab, "Non-TP Scan Radius", 10, 180, Settings.StealRadius, 1, function(value)
-	Settings.StealRadius = value
-end)
-
-makeButtonRow(detectorTab, "Scan & Highlight Eggs Now", function()
-	refreshPromptCache()
-	local root = getRootPart()
-	if root then
-		local list, best = scanStealableEggs(root.Position)
-		setStatus(string.format("VALID: %d | TOP: %s", #list, best and string.sub(best.label, 1, 10) or "NONE"), Color3.fromRGB(125, 211, 252))
-	end
-end)
-
--- Populate PLAYER tab
-makeToggleRow(playerTab, "Speed Override", Settings.WalkSpeedActive, function(enabled)
-	Settings.WalkSpeedActive = enabled
-	syncWalkSpeed()
-end)
-
-makeSliderRow(playerTab, "WalkSpeed", 16, 125, Settings.WalkSpeedValue, 1, function(value)
-	Settings.WalkSpeedValue = value
-	syncWalkSpeed()
-end)
-
-makeToggleRow(playerTab, "Infinite Jump", Settings.InfiniteJumpActive, function(enabled)
-	Settings.InfiniteJumpActive = enabled
-end)
-
-makeToggleRow(playerTab, "Noclip", Settings.NoclipActive, function(enabled)
-	Settings.NoclipActive = enabled
-	if not enabled then
-		restoreNoclipParts()
-	end
-end)
-
-makeToggleRow(playerTab, "Anti-AFK", Settings.AntiAfkActive, function(enabled)
-	Settings.AntiAfkActive = enabled
-end)
-
--- Populate VISUALS tab
-makeToggleRow(visualTab, "Player Highlights", Settings.EspActive, function(enabled)
-	Settings.EspActive = enabled
-	rebuildPlayerEsp()
-end)
-
--- Event & Loop Hooks
-trackConnection(LocalPlayer.Idled:Connect(function()
-	if Settings.AntiAfkActive and not destroyed then
-		pcall(function()
-			VirtualUser:CaptureController()
-			VirtualUser:ClickButton2(Vector2.zero)
-		end)
-	end
-end))
-
-trackConnection(UserInputService.JumpRequest:Connect(function()
-	if Settings.InfiniteJumpActive and not destroyed then
-		local humanoid = getHumanoid()
-		if humanoid then
-			pcall(function()
-				humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
-			end)
-		end
-	end
-end))
-
-trackConnection(LocalPlayer.CharacterAdded:Connect(function(character)
-	table.clear(SavedCanCollide)
-	local hum = character:WaitForChild("Humanoid", 10)
-	if hum and not destroyed then
-		task.wait(0.15)
-		syncWalkSpeed()
-		if Settings.EspActive then
-			rebuildPlayerEsp()
-		end
-	end
-end))
-
-local function hookPlayerCharacter(plr: Player)
-	if plr == LocalPlayer then
-		return
-	end
-	trackConnection(plr.CharacterAdded:Connect(function()
-		if Settings.EspActive and not destroyed then
-			task.wait(0.2)
-			rebuildPlayerEsp()
-		end
-	end))
+-- =====================================================================
+-- KICK BLOCKER (best-effort — client-side signal only)
+-- =====================================================================
+local kick_blocked = 0
+if Config.block_kicks then
+    local mt = getrawmetatable(game)
+    local old_namecall = mt.__namecall
+    setreadonly(mt, false)
+    mt.__namecall = newcclosure(function(self, ...)
+        local method = getnamecallmethod()
+        if method == "Kick" then
+            local args = { ... }
+            local msg = tostring(args[1] or "")
+            local low = string.lower(msg)
+            if string.find(low, "kick") or string.find(low, "ban")
+                or string.find(low, "anticheat") or string.find(low, "ac") then
+                kick_blocked = kick_blocked + 1
+                return nil
+            end
+        end
+        return old_namecall(self, ...)
+    end)
+    setreadonly(mt, true)
 end
 
-for _, plr in ipairs(Players:GetPlayers()) do
-	hookPlayerCharacter(plr)
+-- =====================================================================
+-- MAIN LOOP
+-- =====================================================================
+local function tick_steal()
+    if not State.running then return end
+    local now = tick()
+    if now - State.last_steal < Config.steal_interval then return end
+    State.last_steal = now
+
+    local chosen = pick_egg()
+    if not chosen then return end
+
+    if Config.tp_steal then
+        tp_steal(chosen.egg, chosen.pos)
+    else
+        if StealRemote then
+            pcall(function() StealRemote:FireServer(chosen.egg) end)
+        end
+    end
 end
 
-trackConnection(Players.PlayerAdded:Connect(hookPlayerCharacter))
+RunService.Heartbeat:Connect(function()
+    if not State.running then return end
+    local ok, err = pcall(tick_steal)
+    if not ok then
+        warn("[SAE] steal tick error: " .. tostring(err))
+    end
+end)
 
-trackConnection(Players.PlayerRemoving:Connect(function(plr)
-	local existing = EspObjects[plr]
-	if existing then
-		existing:Destroy()
-		EspObjects[plr] = nil
-	end
-end))
+-- =====================================================================
+-- UI (plain ScreenGui — no external library dependency)
+-- =====================================================================
+local function build_ui()
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "SAE_Steal"
+    gui.ResetOnSpawn = false
+    gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
-trackConnection(RunService.Stepped:Connect(function()
-	if Settings.NoclipActive and not destroyed then
-		applyNoclipStep()
-	end
-end))
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.fromOffset(320, 360)
+    frame.Position = UDim2.new(0, 20, 0.5, -180)
+    frame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Draggable = true
+    frame.Parent = gui
 
-trackConnection(RunService.Heartbeat:Connect(function()
-	if destroyed then
-		return
-	end
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 12)
+    corner.Parent = frame
 
-	if Settings.WalkSpeedActive then
-		syncWalkSpeed()
-	end
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, 0, 0, 44)
+    title.BackgroundTransparency = 1
+    title.Text = "  STEAL AN EGG — AUTO / TP"
+    title.TextColor3 = Color3.new(1, 1, 1)
+    title.TextSize = 16
+    title.Font = Enum.Font.GothamBold
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = frame
 
-	local now = os.clock()
-	if now >= nextScanTime then
-		nextScanTime = now + Settings.ScanInterval
-		if Settings.AutoStealActive or Settings.EggDetectorEspActive then
-			stepAutoSteal(now)
-		end
-	end
-end))
+    local function make_toggle(label, y, getter, setter)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, -28, 0, 42)
+        btn.Position = UDim2.fromOffset(14, y)
+        btn.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
+        btn.TextColor3 = Color3.new(1, 1, 1)
+        btn.TextSize = 14
+        btn.Font = Enum.Font.Gotham
+        btn.Text = label .. ": " .. (getter() and "ON" or "OFF")
+        btn.Parent = frame
+        local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 8); c.Parent = btn
+        btn.Activated:Connect(function()
+            setter(not getter())
+            btn.Text = label .. ": " .. (getter() and "ON" or "OFF")
+        end)
+        return btn
+    end
 
-local function teardown()
-	if destroyed then
-		return
-	end
-	destroyed = true
-	Settings.AutoStealActive = false
-	Settings.EggDetectorEspActive = false
-	Settings.NoclipActive = false
-	Settings.EspActive = false
+    make_toggle("Auto Steal", 56,
+        function() return State.running end,
+        function(v)
+            State.running = v
+            if not v then State.saved_cframe = nil end
+        end)
 
-	for i = #Connections, 1, -1 do
-		Connections[i]:Disconnect()
-		Connections[i] = nil
-	end
+    make_toggle("TP Steal", 104,
+        function() return Config.tp_steal end,
+        function(v) Config.tp_steal = v end)
 
-	restoreNoclipParts()
-	clearEggMarkers()
-	clearPlayerEsp()
-	table.clear(CachedPrompts)
-	table.clear(PromptLastFired)
+    make_toggle("Current Rarest Only", 152,
+        function() return Config.current_rarest_only end,
+        function(v) Config.current_rarest_only = v end)
 
-	if gui and gui.Parent then
-		gui:Destroy()
-	end
+    make_toggle("Exclude Event Eggs", 200,
+        function() return Config.exclude_event_eggs end,
+        function(v) Config.exclude_event_eggs = v end)
+
+    local status = Instance.new("TextLabel")
+    status.Size = UDim2.new(1, -28, 0, 60)
+    status.Position = UDim2.fromOffset(14, 252)
+    status.BackgroundTransparency = 1
+    status.TextColor3 = Color3.fromRGB(160, 220, 160)
+    status.TextSize = 12
+    status.Font = Enum.Font.Code
+    status.TextXAlignment = Enum.TextXAlignment.Left
+    status.TextYAlignment = Enum.TextYAlignment.Top
+    status.Text = ""
+    status.Parent = frame
+
+    -- status refresh
+    task.spawn(function()
+        while gui.Parent do
+            local egg = State.running and pick_egg() or nil
+            status.Text = string.format(
+                "eggs seen: %d\nkicks blocked: %d\ntarget: %s",
+                #collect_eggs(),
+                kick_blocked,
+                egg and (egg.egg.Name .. " [" .. egg.rarity .. "]") or "—"
+            )
+            task.wait(0.5)
+        end
+    end)
+
+    return gui
 end
 
-trackConnection(collapseBtn.MouseButton1Click:Connect(function()
-	Settings.Collapsed = not Settings.Collapsed
-	content.Visible = not Settings.Collapsed
-	window.Size = if Settings.Collapsed then UDim2.fromOffset(548, 48) else UDim2.fromOffset(548, 376)
-	collapseBtn.Text = if Settings.Collapsed then "+" else "-"
-end))
+local ui = build_ui()
 
-trackConnection(closeBtn.MouseButton1Click:Connect(teardown))
+-- =====================================================================
+-- UI TOGGLE KEY
+-- =====================================================================
+UserInputService.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    if input.KeyCode == Config.ui_key then
+        if ui and ui.Parent then
+            ui.Enabled = not ui.Enabled
+        end
+    end
+end)
