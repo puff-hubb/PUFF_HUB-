@@ -1,0 +1,1160 @@
+-- Check for table that is shared between executions.
+if not shared then
+	return warn("No shared, no script.")
+end
+
+-- Services.
+local playersService = game:GetService("Players")
+local runService = game:GetService("RunService")
+local userInputService = game:GetService("UserInputService")
+local tweenService = game:GetService("TweenService")
+local coreGui = game:GetService("CoreGui")
+
+-- Detach previous execution.
+if shared.StickyHub then
+	shared.StickyHub.detach()
+end
+
+local StickyHub = {}
+
+-- Data2Code serializer for dumps.
+local Data2Code = nil
+pcall(function()
+	Data2Code = loadstring(game:HttpGet("https://raw.githubusercontent.com/Awakenchan/GcViewerV2/refs/heads/main/Utility/Data2Code%40Amity.lua"))()
+end)
+
+-- Constants.
+local PALETTE = {
+	Navy = Color3.fromRGB(58, 110, 255),
+	Ice = Color3.fromRGB(120, 200, 255),
+	Red = Color3.fromRGB(255, 70, 70),
+	Green = Color3.fromRGB(70, 255, 130),
+	Pink = Color3.fromRGB(255, 100, 200),
+	Cyan = Color3.fromRGB(70, 230, 255),
+	White = Color3.fromRGB(255, 255, 255),
+}
+
+local THEME = {
+	background = Color3.fromRGB(7, 11, 26),
+	topbar = Color3.fromRGB(10, 16, 38),
+	sidebar = Color3.fromRGB(9, 14, 32),
+	row = Color3.fromRGB(14, 21, 46),
+	text = Color3.fromRGB(225, 232, 255),
+	muted = Color3.fromRGB(125, 140, 185),
+}
+
+local SKIN_PATTERNS = { "skin", "wrap", "camo", "finish", "cosmetic", "unlocked", "owned" }
+
+local SKELETON = {
+	{ "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+	{ "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+	{ "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+	{ "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+	{ "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+}
+
+-- Config.
+local config = {
+	aimbot = true,
+	aimMode = "Mouse",
+	aimPart = "Head",
+	aimKey = Enum.UserInputType.MouseButton2,
+	menuKey = Enum.KeyCode.RightShift,
+	fov = 160,
+	smoothing = 0.3,
+	prediction = 0.05,
+	teamCheck = true,
+	wallCheck = true,
+	stickyAim = false,
+	showFov = true,
+	silentAim = true,
+	silentNeedsKey = false,
+	hitChance = 100,
+	triggerbot = false,
+	triggerDelay = 0.05,
+	triggerRadius = 12,
+	esp = true,
+	espBox = true,
+	espName = true,
+	espHealth = true,
+	espTracer = false,
+	espSkeleton = false,
+	espChams = false,
+	espDistance = 1500,
+	espColor = "Red",
+	accentName = "Navy",
+	accent = PALETTE.Navy,
+	targetHud = true,
+	watermark = true,
+}
+
+-- State.
+local localPlayer = playersService.LocalPlayer
+local currentCamera = workspace.CurrentCamera
+local connections = {}
+local espObjects = {}
+local accentUpdaters = {}
+local tabs = {}
+local aiming = false
+local lockedPlayer = nil
+local silentPosition = nil
+local listening = nil
+local lastTrigger = 0
+local fps = 60
+
+---Create an instance with properties.
+---@param class string
+---@param props table
+---@param parent Instance
+---@return Instance
+local function new(class, props, parent)
+	local instance = Instance.new(class)
+
+	for key, value in pairs(props) do
+		instance[key] = value
+	end
+
+	instance.Parent = parent
+	return instance
+end
+
+---Tween helper.
+local function tween(instance, props, time)
+	tweenService:Create(instance, TweenInfo.new(time or 0.18, Enum.EasingStyle.Quad), props):Play()
+end
+
+---Register a function that refreshes accent colors.
+local function onAccent(callback)
+	callback()
+	table.insert(accentUpdaters, callback)
+end
+
+local function connect(signal, callback)
+	local connection = signal:Connect(callback)
+	table.insert(connections, connection)
+	return connection
+end
+
+-- GUI root.
+local screenGui = new("ScreenGui", {
+	Name = tostring(math.random(100000, 999999)),
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, gethui and gethui() or coreGui)
+
+local main = new("Frame", {
+	Size = UDim2.fromOffset(620, 430),
+	Position = UDim2.new(0.5, -310, 0.5, -215),
+	BackgroundColor3 = THEME.background,
+	BorderSizePixel = 0,
+	ClipsDescendants = true,
+}, screenGui)
+new("UICorner", { CornerRadius = UDim.new(0, 12) }, main)
+new("UIGradient", {
+	Rotation = 90,
+	Color = ColorSequence.new(Color3.fromRGB(14, 24, 56), Color3.fromRGB(5, 8, 20)),
+}, main)
+
+local mainStroke = new("UIStroke", { Thickness = 1.5 }, main)
+onAccent(function()
+	mainStroke.Color = config.accent
+end)
+
+local modal = new("TextButton", { Text = "", Modal = true, Size = UDim2.new(), BackgroundTransparency = 1 }, main)
+
+local topbar = new("Frame", {
+	Size = UDim2.new(1, 0, 0, 44),
+	BackgroundColor3 = THEME.topbar,
+	BorderSizePixel = 0,
+}, main)
+
+local accentLine = new("Frame", {
+	Position = UDim2.new(0, 0, 1, -2),
+	Size = UDim2.new(1, 0, 0, 2),
+	BackgroundColor3 = Color3.new(1, 1, 1),
+	BorderSizePixel = 0,
+}, topbar)
+local accentGradient = new("UIGradient", {}, accentLine)
+onAccent(function()
+	accentGradient.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, THEME.background),
+		ColorSequenceKeypoint.new(0.5, config.accent),
+		ColorSequenceKeypoint.new(1, THEME.background),
+	})
+end)
+
+local title = new("TextLabel", {
+	Text = "STICKY HUB  <font color=\"rgb(125,140,185)\">/  Rivals</font>",
+	RichText = true,
+	Font = Enum.Font.GothamBold,
+	TextSize = 17,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Position = UDim2.fromOffset(18, 0),
+	Size = UDim2.new(1, -36, 1, 0),
+	BackgroundTransparency = 1,
+}, topbar)
+onAccent(function()
+	title.TextColor3 = config.accent
+end)
+
+new("TextLabel", {
+	Text = "RightShift: menu",
+	Font = Enum.Font.Gotham,
+	TextSize = 12,
+	TextColor3 = THEME.muted,
+	TextXAlignment = Enum.TextXAlignment.Right,
+	Position = UDim2.fromOffset(18, 0),
+	Size = UDim2.new(1, -36, 1, 0),
+	BackgroundTransparency = 1,
+}, topbar)
+
+local sidebar = new("Frame", {
+	Position = UDim2.fromOffset(0, 44),
+	Size = UDim2.new(0, 140, 1, -44),
+	BackgroundColor3 = THEME.sidebar,
+	BorderSizePixel = 0,
+}, main)
+new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, sidebar)
+new("UIPadding", { PaddingTop = UDim.new(0, 12), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, sidebar)
+
+local content = new("Frame", {
+	Position = UDim2.fromOffset(140, 44),
+	Size = UDim2.new(1, -140, 1, -44),
+	BackgroundTransparency = 1,
+}, main)
+
+-- Toast notifications.
+local toastHolder = new("Frame", {
+	Position = UDim2.new(1, -240, 1, -20),
+	Size = UDim2.fromOffset(230, 0),
+	AnchorPoint = Vector2.new(0, 1),
+	BackgroundTransparency = 1,
+}, screenGui)
+new("UIListLayout", { Padding = UDim.new(0, 6), VerticalAlignment = Enum.VerticalAlignment.Bottom }, toastHolder)
+
+---Show a short notification.
+---@param text string
+local function notify(text)
+	local toast = new("TextLabel", {
+		Text = text,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 13,
+		TextColor3 = THEME.text,
+		Size = UDim2.new(1, 0, 0, 30),
+		BackgroundColor3 = THEME.topbar,
+		BorderSizePixel = 0,
+		BackgroundTransparency = 1,
+		TextTransparency = 1,
+	}, toastHolder)
+	new("UICorner", { CornerRadius = UDim.new(0, 6) }, toast)
+
+	local stroke = new("UIStroke", { Color = config.accent, Thickness = 1, Transparency = 1 }, toast)
+	tween(toast, { BackgroundTransparency = 0, TextTransparency = 0 })
+	tween(stroke, { Transparency = 0 })
+
+	task.delay(3, function()
+		tween(toast, { BackgroundTransparency = 1, TextTransparency = 1 })
+		tween(stroke, { Transparency = 1 })
+		task.wait(0.25)
+		toast:Destroy()
+	end)
+end
+
+-- Window dragging.
+do
+	local dragging, dragStart, startPos = false, nil, nil
+
+	connect(topbar.InputBegan, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging, dragStart, startPos = true, input.Position, main.Position
+		end
+	end)
+
+	connect(userInputService.InputChanged, function(input)
+		if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+			local delta = input.Position - dragStart
+			main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end)
+
+	connect(userInputService.InputEnded, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = false
+		end
+	end)
+end
+
+---Create a tab and return its page.
+---@param name string
+---@return ScrollingFrame
+local function addTab(name)
+	local button = new("TextButton", {
+		Text = name,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 14,
+		TextColor3 = THEME.muted,
+		Size = UDim2.new(1, 0, 0, 34),
+		BackgroundColor3 = THEME.row,
+		AutoButtonColor = false,
+		BorderSizePixel = 0,
+	}, sidebar)
+	new("UICorner", { CornerRadius = UDim.new(0, 7) }, button)
+
+	local page = new("ScrollingFrame", {
+		Size = UDim2.new(1, -16, 1, -16),
+		Position = UDim2.fromOffset(8, 8),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 3,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		CanvasSize = UDim2.new(),
+		Visible = false,
+	}, content)
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+	new("UIPadding", { PaddingRight = UDim.new(0, 6) }, page)
+
+	local tab = { button = button, page = page }
+	table.insert(tabs, tab)
+
+	function tab.select()
+		for _, other in ipairs(tabs) do
+			other.page.Visible = other == tab
+			tween(other.button, {
+				BackgroundColor3 = other == tab and config.accent or THEME.row,
+				TextColor3 = other == tab and Color3.new(1, 1, 1) or THEME.muted,
+			})
+		end
+	end
+
+	connect(button.MouseButton1Click, tab.select)
+
+	if #tabs == 1 then
+		tab.select()
+	end
+
+	return page
+end
+
+---Create a row frame.
+local function row(page, height)
+	local frame = new("Frame", {
+		Size = UDim2.new(1, 0, 0, height or 32),
+		BackgroundColor3 = THEME.row,
+		BorderSizePixel = 0,
+	}, page)
+	new("UICorner", { CornerRadius = UDim.new(0, 7) }, frame)
+	return frame
+end
+
+local function rowLabel(frame, text)
+	return new("TextLabel", {
+		Text = text,
+		Font = Enum.Font.Gotham,
+		TextSize = 14,
+		TextColor3 = THEME.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Position = UDim2.fromOffset(12, 0),
+		Size = UDim2.new(0.6, 0, 0, 32),
+		BackgroundTransparency = 1,
+	}, frame)
+end
+
+---Add a section header.
+local function addSection(page, text)
+	local label = new("TextLabel", {
+		Text = string.upper(text),
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Size = UDim2.new(1, 0, 0, 20),
+		BackgroundTransparency = 1,
+	}, page)
+	onAccent(function()
+		label.TextColor3 = config.accent
+	end)
+end
+
+---Add a toggle bound to config[key].
+local function addToggle(page, text, key, callback)
+	local frame = row(page)
+	rowLabel(frame, text)
+
+	local track = new("Frame", {
+		Size = UDim2.fromOffset(40, 20),
+		Position = UDim2.new(1, -52, 0.5, -10),
+		BorderSizePixel = 0,
+	}, frame)
+	new("UICorner", { CornerRadius = UDim.new(1, 0) }, track)
+
+	local knob = new("Frame", {
+		Size = UDim2.fromOffset(16, 16),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+	}, track)
+	new("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
+
+	local function refresh(animate)
+		local on = config[key]
+		local goalColor = on and config.accent or Color3.fromRGB(34, 44, 80)
+		local goalPos = on and UDim2.fromOffset(22, 2) or UDim2.fromOffset(2, 2)
+
+		if animate then
+			tween(track, { BackgroundColor3 = goalColor })
+			tween(knob, { Position = goalPos })
+		else
+			track.BackgroundColor3 = goalColor
+			knob.Position = goalPos
+		end
+	end
+
+	onAccent(function()
+		refresh(false)
+	end)
+
+	local button = new("TextButton", { Text = "", Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1 }, frame)
+	connect(button.MouseButton1Click, function()
+		config[key] = not config[key]
+		refresh(true)
+
+		if callback then
+			callback(config[key])
+		end
+	end)
+end
+
+---Add a slider bound to config[key].
+local function addSlider(page, text, key, minValue, maxValue, step, suffix)
+	local frame = row(page, 48)
+	rowLabel(frame, text)
+
+	local valueLabel = new("TextLabel", {
+		Font = Enum.Font.GothamMedium,
+		TextSize = 13,
+		TextColor3 = THEME.muted,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		Position = UDim2.new(0.5, 0, 0, 0),
+		Size = UDim2.new(0.5, -12, 0, 32),
+		BackgroundTransparency = 1,
+	}, frame)
+
+	local bar = new("Frame", {
+		Position = UDim2.new(0, 12, 0, 34),
+		Size = UDim2.new(1, -24, 0, 6),
+		BackgroundColor3 = Color3.fromRGB(30, 40, 74),
+		BorderSizePixel = 0,
+	}, frame)
+	new("UICorner", { CornerRadius = UDim.new(1, 0) }, bar)
+
+	local fill = new("Frame", { Size = UDim2.new(0, 0, 1, 0), BorderSizePixel = 0 }, bar)
+	new("UICorner", { CornerRadius = UDim.new(1, 0) }, fill)
+	onAccent(function()
+		fill.BackgroundColor3 = config.accent
+	end)
+
+	local function render()
+		local ratio = (config[key] - minValue) / (maxValue - minValue)
+		fill.Size = UDim2.new(math.clamp(ratio, 0, 1), 0, 1, 0)
+		valueLabel.Text = tostring(math.floor(config[key] * 100 + 0.5) / 100) .. (suffix or "")
+	end
+
+	local function setFromX(x)
+		local ratio = math.clamp((x - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
+		local value = minValue + (maxValue - minValue) * ratio
+		config[key] = math.clamp(math.floor(value / step + 0.5) * step, minValue, maxValue)
+		render()
+	end
+
+	render()
+
+	local dragging = false
+	local hit = new("TextButton", {
+		Text = "",
+		Position = UDim2.new(0, 12, 0, 28),
+		Size = UDim2.new(1, -24, 0, 18),
+		BackgroundTransparency = 1,
+	}, frame)
+
+	connect(hit.InputBegan, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = true
+			setFromX(input.Position.X)
+		end
+	end)
+
+	connect(userInputService.InputChanged, function(input)
+		if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+			setFromX(input.Position.X)
+		end
+	end)
+
+	connect(userInputService.InputEnded, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = false
+		end
+	end)
+end
+
+---Add a cycling dropdown bound to config[key].
+local function addDropdown(page, text, key, options, callback)
+	local frame = row(page)
+	rowLabel(frame, text)
+
+	local button = new("TextButton", {
+		Text = tostring(config[key]),
+		Font = Enum.Font.GothamMedium,
+		TextSize = 13,
+		TextColor3 = Color3.new(1, 1, 1),
+		Size = UDim2.fromOffset(120, 22),
+		Position = UDim2.new(1, -132, 0.5, -11),
+		AutoButtonColor = false,
+		BorderSizePixel = 0,
+	}, frame)
+	new("UICorner", { CornerRadius = UDim.new(0, 5) }, button)
+	onAccent(function()
+		button.BackgroundColor3 = config.accent
+	end)
+
+	connect(button.MouseButton1Click, function()
+		local index = table.find(options, config[key]) or 0
+		config[key] = options[index % #options + 1]
+		button.Text = config[key]
+
+		if callback then
+			callback(config[key])
+		end
+	end)
+end
+
+---Add a keybind bound to config[key].
+local function addKeybind(page, text, key)
+	local frame = row(page)
+	rowLabel(frame, text)
+
+	local button = new("TextButton", {
+		Text = config[key].Name,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 13,
+		TextColor3 = Color3.new(1, 1, 1),
+		Size = UDim2.fromOffset(120, 22),
+		Position = UDim2.new(1, -132, 0.5, -11),
+		BackgroundColor3 = Color3.fromRGB(34, 44, 80),
+		AutoButtonColor = false,
+		BorderSizePixel = 0,
+	}, frame)
+	new("UICorner", { CornerRadius = UDim.new(0, 5) }, button)
+
+	connect(button.MouseButton1Click, function()
+		button.Text = "..."
+		listening = function(bind)
+			config[key] = bind
+			button.Text = bind.Name
+		end
+	end)
+end
+
+---Add a push button.
+local function addButton(page, text, callback)
+	local button = new("TextButton", {
+		Text = text,
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
+		TextColor3 = Color3.new(1, 1, 1),
+		Size = UDim2.new(1, 0, 0, 34),
+		AutoButtonColor = false,
+		BorderSizePixel = 0,
+	}, page)
+	new("UICorner", { CornerRadius = UDim.new(0, 7) }, button)
+	onAccent(function()
+		button.BackgroundColor3 = config.accent
+	end)
+
+	connect(button.MouseButton1Click, callback)
+end
+
+-- Drawings.
+local fovCircle = Drawing.new("Circle")
+fovCircle.Thickness = 1
+fovCircle.NumSides = 64
+fovCircle.Filled = false
+fovCircle.Transparency = 1
+
+local watermark = Drawing.new("Text")
+watermark.Size = 15
+watermark.Outline = true
+watermark.Position = Vector2.new(14, 10)
+
+local targetHud = Drawing.new("Text")
+targetHud.Size = 15
+targetHud.Outline = true
+targetHud.Center = true
+targetHud.Color = Color3.new(1, 1, 1)
+
+---Check if a player is a valid target.
+---@param player Player
+---@return boolean
+local function isValidTarget(player)
+	if player == localPlayer then
+		return false
+	end
+
+	if config.teamCheck and player.Team and player.Team == localPlayer.Team then
+		return false
+	end
+
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+
+	return humanoid ~= nil and root ~= nil and humanoid.Health > 0
+end
+
+---Check line of sight to a part. Any non-character geometry in between blocks it.
+---@param part BasePart
+---@return boolean
+local function isVisible(part)
+	local ignore = { currentCamera }
+
+	for _, player in ipairs(playersService:GetPlayers()) do
+		if player.Character then
+			table.insert(ignore, player.Character)
+		end
+	end
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = ignore
+	params.IgnoreWater = true
+
+	local origin = currentCamera.CFrame.Position
+	local result = workspace:Raycast(origin, part.Position - origin, params)
+
+	-- Transparent parts do not count as walls.
+	while result and (result.Instance.Transparency >= 0.9 or not result.Instance.CanCollide) do
+		table.insert(ignore, result.Instance)
+		params.FilterDescendantsInstances = ignore
+		result = workspace:Raycast(origin, part.Position - origin, params)
+	end
+
+	return result == nil
+end
+
+---Resolve the aim part for a character.
+local function getAimPart(character)
+	return character:FindFirstChild(config.aimPart) or character:FindFirstChild("HumanoidRootPart")
+end
+
+---Return closest valid player and part to the cursor inside a radius.
+---@param radius number
+---@return Player?, BasePart?
+local function getClosestPlayer(radius)
+	local closest, closestPart, closestDist = nil, nil, math.huge
+	local mousePos = userInputService:GetMouseLocation()
+
+	for _, player in ipairs(playersService:GetPlayers()) do
+		if not isValidTarget(player) then
+			continue
+		end
+
+		local part = getAimPart(player.Character)
+		if not part then
+			continue
+		end
+
+		local screenPos, onScreen = currentCamera:WorldToViewportPoint(part.Position)
+		if not onScreen then
+			continue
+		end
+
+		local dist = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
+		if dist > radius or dist >= closestDist then
+			continue
+		end
+
+		-- Behind a wall: target is dropped entirely.
+		if config.wallCheck and not isVisible(part) then
+			continue
+		end
+
+		closest, closestPart, closestDist = player, part, dist
+	end
+
+	return closest, closestPart
+end
+
+---Predicted world position for a part.
+local function getAimPosition(player, part)
+	local root = player.Character:FindFirstChild("HumanoidRootPart")
+
+	if root and config.prediction > 0 then
+		return part.Position + root.AssemblyLinearVelocity * config.prediction
+	end
+
+	return part.Position
+end
+
+---Create ESP objects for a player.
+---@param player Player
+local function createEsp(player)
+	if player == localPlayer or espObjects[player] then
+		return
+	end
+
+	local esp = {
+		box = Drawing.new("Square"),
+		name = Drawing.new("Text"),
+		health = Drawing.new("Line"),
+		tracer = Drawing.new("Line"),
+		skeleton = {},
+		chams = new("Highlight", {
+			FillTransparency = 0.5,
+			OutlineTransparency = 0,
+			DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+			Enabled = false,
+		}, screenGui),
+	}
+
+	esp.box.Thickness = 1
+	esp.box.Filled = false
+	esp.name.Size = 13
+	esp.name.Center = true
+	esp.name.Outline = true
+	esp.health.Thickness = 2
+	esp.tracer.Thickness = 1
+
+	for index = 1, #SKELETON do
+		local line = Drawing.new("Line")
+		line.Thickness = 1
+		esp.skeleton[index] = line
+	end
+
+	espObjects[player] = esp
+end
+
+---Destroy ESP objects for a player.
+---@param player Player
+local function removeEsp(player)
+	local esp = espObjects[player]
+	if not esp then
+		return
+	end
+
+	esp.box:Remove()
+	esp.name:Remove()
+	esp.health:Remove()
+	esp.tracer:Remove()
+	esp.chams:Destroy()
+
+	for _, line in ipairs(esp.skeleton) do
+		line:Remove()
+	end
+
+	espObjects[player] = nil
+end
+
+---Hide all ESP objects for a player.
+local function hideEsp(esp)
+	esp.box.Visible = false
+	esp.name.Visible = false
+	esp.health.Visible = false
+	esp.tracer.Visible = false
+	esp.chams.Enabled = false
+
+	for _, line in ipairs(esp.skeleton) do
+		line.Visible = false
+	end
+end
+
+---Update ESP every frame.
+local function updateEsp()
+	local color = PALETTE[config.espColor]
+	local viewport = currentCamera.ViewportSize
+	local cameraPos = currentCamera.CFrame.Position
+
+	for player, esp in pairs(espObjects) do
+		if not config.esp or not isValidTarget(player) then
+			hideEsp(esp)
+			continue
+		end
+
+		local character = player.Character
+		local root = character.HumanoidRootPart
+		local humanoid = character:FindFirstChildOfClass("Humanoid")
+		local distance = (root.Position - cameraPos).Magnitude
+
+		local rootPos, onScreen = currentCamera:WorldToViewportPoint(root.Position)
+		if not onScreen or distance > config.espDistance then
+			hideEsp(esp)
+			continue
+		end
+
+		local head = character:FindFirstChild("Head") or root
+		local headPos = currentCamera:WorldToViewportPoint(head.Position + Vector3.new(0, 0.7, 0))
+		local legPos = currentCamera:WorldToViewportPoint(root.Position - Vector3.new(0, 3, 0))
+
+		local height = math.abs(legPos.Y - headPos.Y)
+		local width = height / 2
+		local topLeft = Vector2.new(rootPos.X - width / 2, headPos.Y)
+
+		esp.box.Color = color
+		esp.box.Size = Vector2.new(width, height)
+		esp.box.Position = topLeft
+		esp.box.Visible = config.espBox
+
+		esp.name.Color = Color3.new(1, 1, 1)
+		esp.name.Text = string.format("%s [%dm]", player.DisplayName, distance)
+		esp.name.Position = Vector2.new(rootPos.X, headPos.Y - 16)
+		esp.name.Visible = config.espName
+
+		local ratio = math.clamp(humanoid.Health / humanoid.MaxHealth, 0, 1)
+		esp.health.From = Vector2.new(topLeft.X - 5, topLeft.Y + height)
+		esp.health.To = Vector2.new(topLeft.X - 5, topLeft.Y + height - height * ratio)
+		esp.health.Color = Color3.fromRGB(255 * (1 - ratio), 255 * ratio, 0)
+		esp.health.Visible = config.espHealth
+
+		esp.tracer.Color = color
+		esp.tracer.From = Vector2.new(viewport.X / 2, viewport.Y)
+		esp.tracer.To = Vector2.new(rootPos.X, legPos.Y)
+		esp.tracer.Visible = config.espTracer
+
+		if config.espChams then
+			if esp.chams.Adornee ~= character then
+				esp.chams.Adornee = character
+			end
+
+			esp.chams.FillColor = color
+			esp.chams.OutlineColor = color
+		end
+		esp.chams.Enabled = config.espChams
+
+		for index, pair in ipairs(SKELETON) do
+			local line = esp.skeleton[index]
+			local partA = character:FindFirstChild(pair[1])
+			local partB = character:FindFirstChild(pair[2])
+
+			if config.espSkeleton and partA and partB then
+				local a, visibleA = currentCamera:WorldToViewportPoint(partA.Position)
+				local b, visibleB = currentCamera:WorldToViewportPoint(partB.Position)
+
+				line.From = Vector2.new(a.X, a.Y)
+				line.To = Vector2.new(b.X, b.Y)
+				line.Color = color
+				line.Visible = visibleA and visibleB
+			else
+				line.Visible = false
+			end
+		end
+	end
+end
+
+---Aimbot, silent aim target, triggerbot, FOV circle and HUD.
+local function updateAimbot()
+	local mousePos = userInputService:GetMouseLocation()
+
+	fovCircle.Position = mousePos
+	fovCircle.Radius = config.fov
+	fovCircle.Color = config.accent
+	fovCircle.Visible = (config.aimbot or config.silentAim) and config.showFov
+
+	watermark.Color = config.accent
+	watermark.Text = string.format("STICKY HUB | Rivals | %d fps", fps)
+	watermark.Visible = config.watermark
+
+	local targetPlayer, targetPart
+
+	if config.stickyAim and lockedPlayer and isValidTarget(lockedPlayer) then
+		local part = getAimPart(lockedPlayer.Character)
+
+		-- Lock drops the moment the target goes behind a wall.
+		if part and (not config.wallCheck or isVisible(part)) then
+			targetPlayer, targetPart = lockedPlayer, part
+		end
+	end
+
+	if not targetPlayer then
+		targetPlayer, targetPart = getClosestPlayer(config.fov)
+		lockedPlayer = config.stickyAim and targetPlayer or nil
+	end
+
+	-- Silent aim redirects bullets at the target found above.
+	local silentActive = config.silentAim and (not config.silentNeedsKey or aiming)
+	silentPosition = silentActive and targetPart and getAimPosition(targetPlayer, targetPart) or nil
+
+	if targetPlayer and targetPart and config.targetHud then
+		local humanoid = targetPlayer.Character:FindFirstChildOfClass("Humanoid")
+		targetHud.Text = string.format("%s  |  %d HP", targetPlayer.DisplayName, humanoid and humanoid.Health or 0)
+		targetHud.Position = Vector2.new(currentCamera.ViewportSize.X / 2, currentCamera.ViewportSize.Y - 90)
+		targetHud.Visible = true
+	else
+		targetHud.Visible = false
+	end
+
+	if config.aimbot and aiming and targetPlayer and targetPart then
+		local aimPosition = getAimPosition(targetPlayer, targetPart)
+
+		if config.aimMode == "Camera" then
+			local goal = CFrame.new(currentCamera.CFrame.Position, aimPosition)
+			currentCamera.CFrame = currentCamera.CFrame:Lerp(goal, math.clamp(config.smoothing, 0.01, 1))
+		else
+			local screenPos = currentCamera:WorldToViewportPoint(aimPosition)
+			local delta = Vector2.new(screenPos.X, screenPos.Y) - mousePos
+			mousemoverel(delta.X * config.smoothing, delta.Y * config.smoothing)
+		end
+	end
+
+	if config.triggerbot and tick() - lastTrigger >= config.triggerDelay and isrbxactive() then
+		local _, part = getClosestPlayer(config.triggerRadius)
+
+		if part then
+			lastTrigger = tick()
+			mouse1click()
+		end
+	end
+end
+
+-- Silent aim hook: game raycasts get their direction pointed at the target.
+local oldNamecall
+oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+	if silentPosition and not checkcaller() and self == workspace and getnamecallmethod() == "Raycast" then
+		local args = { ... }
+		local origin, direction = args[1], args[2]
+
+		if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" and math.random(1, 100) <= config.hitChance then
+			args[2] = (silentPosition - origin).Unit * math.max(direction.Magnitude, 1)
+			return oldNamecall(self, unpack(args))
+		end
+	end
+
+	return oldNamecall(self, ...)
+end))
+
+-- Skins: local only, nothing is sent to the server so only you see them.
+local skinTables = {}
+
+---Check whether a key looks skin related.
+local function isSkinKey(key)
+	if type(key) ~= "string" then
+		return false
+	end
+
+	local lowered = string.lower(key)
+
+	for _, pattern in ipairs(SKIN_PATTERNS) do
+		if string.find(lowered, pattern, 1, true) then
+			return true
+		end
+	end
+
+	return false
+end
+
+---Scan the GC for tables that hold skin ownership flags.
+local function scanSkins()
+	table.clear(skinTables)
+
+	for _, object in ipairs(getgc(true)) do
+		if type(object) ~= "table" or object == config or object == skinTables then
+			continue
+		end
+
+		local ok, found = pcall(function()
+			for key, value in next, object do
+				if isSkinKey(key) and type(value) == "boolean" then
+					return true
+				end
+			end
+
+			return false
+		end)
+
+		if ok and found then
+			table.insert(skinTables, object)
+		end
+	end
+
+	notify(string.format("Found %d skin tables", #skinTables))
+end
+
+---Flip every skin ownership flag to true on the local client.
+local function unlockSkins()
+	if #skinTables == 0 then
+		scanSkins()
+	end
+
+	local count = 0
+
+	for _, object in ipairs(skinTables) do
+		pcall(function()
+			if isreadonly(object) then
+				setreadonly(object, false)
+			end
+
+			for key, value in next, object do
+				if isSkinKey(key) and value == false then
+					rawset(object, key, true)
+					count += 1
+				end
+			end
+		end)
+	end
+
+	notify(string.format("Unlocked %d skin flags locally", count))
+end
+
+---Copy a serialized dump of skin tables to the clipboard.
+local function dumpSkins()
+	if #skinTables == 0 then
+		scanSkins()
+	end
+
+	if not Data2Code then
+		return notify("Data2Code failed to load")
+	end
+
+	local sample = {}
+
+	for index = 1, math.min(#skinTables, 15) do
+		sample[index] = skinTables[index]
+	end
+
+	setclipboard(Data2Code.Convert(sample, true))
+	notify("Skin dump copied to clipboard")
+end
+
+---Disconnect everything and clean up.
+function StickyHub.detach()
+	for _, connection in ipairs(connections) do
+		connection:Disconnect()
+	end
+
+	for player in pairs(espObjects) do
+		removeEsp(player)
+	end
+
+	silentPosition = nil
+	fovCircle:Remove()
+	watermark:Remove()
+	targetHud:Remove()
+	screenGui:Destroy()
+	shared.StickyHub = nil
+end
+
+-- Aimbot tab.
+local aimPage = addTab("Aimbot")
+addSection(aimPage, "Main")
+addToggle(aimPage, "Enable Aimbot", "aimbot")
+addKeybind(aimPage, "Aim Key", "aimKey")
+addDropdown(aimPage, "Aim Mode", "aimMode", { "Mouse", "Camera" })
+addDropdown(aimPage, "Aim Part", "aimPart", { "Head", "UpperTorso", "HumanoidRootPart" })
+addSection(aimPage, "Tuning")
+addSlider(aimPage, "FOV Radius", "fov", 30, 600, 5, "px")
+addSlider(aimPage, "Smoothing", "smoothing", 0.02, 1, 0.01)
+addSlider(aimPage, "Prediction", "prediction", 0, 0.3, 0.01)
+addSection(aimPage, "Checks")
+addToggle(aimPage, "Team Check", "teamCheck")
+addToggle(aimPage, "Wall Check", "wallCheck")
+addToggle(aimPage, "Sticky Aim", "stickyAim")
+addToggle(aimPage, "Show FOV Circle", "showFov")
+
+-- Silent aim tab.
+local silentPage = addTab("Silent")
+addSection(silentPage, "Bullet Redirect")
+addToggle(silentPage, "Silent Aim", "silentAim")
+addToggle(silentPage, "Only While Aim Key", "silentNeedsKey")
+addSlider(silentPage, "Hit Chance", "hitChance", 1, 100, 1, "%")
+
+-- Triggerbot tab.
+local triggerPage = addTab("Trigger")
+addSection(triggerPage, "Triggerbot")
+addToggle(triggerPage, "Enable Triggerbot", "triggerbot")
+addSlider(triggerPage, "Delay", "triggerDelay", 0, 0.5, 0.01, "s")
+addSlider(triggerPage, "Hit Radius", "triggerRadius", 4, 40, 1, "px")
+
+-- Visuals tab.
+local visualPage = addTab("Visuals")
+addSection(visualPage, "ESP")
+addToggle(visualPage, "Enable ESP", "esp")
+addToggle(visualPage, "Boxes", "espBox")
+addToggle(visualPage, "Names + Distance", "espName")
+addToggle(visualPage, "Health Bar", "espHealth")
+addToggle(visualPage, "Tracers", "espTracer")
+addToggle(visualPage, "Skeleton", "espSkeleton")
+addToggle(visualPage, "Chams", "espChams")
+addDropdown(visualPage, "ESP Color", "espColor", { "Red", "Ice", "Green", "Pink", "Cyan", "White", "Navy" })
+addSlider(visualPage, "Max Distance", "espDistance", 100, 5000, 50, "m")
+addSection(visualPage, "HUD")
+addToggle(visualPage, "Target HUD", "targetHud")
+addToggle(visualPage, "Watermark", "watermark")
+
+-- Skins tab.
+local skinPage = addTab("Skins")
+addSection(skinPage, "Local Unlock")
+addButton(skinPage, "Scan Skin Data", scanSkins)
+addButton(skinPage, "Unlock All Skins", unlockSkins)
+addButton(skinPage, "Dump Skin Tables", dumpSkins)
+
+-- Settings tab.
+local settingsPage = addTab("Settings")
+addSection(settingsPage, "Menu")
+addKeybind(settingsPage, "Menu Key", "menuKey")
+addDropdown(settingsPage, "Accent Color", "accentName", { "Navy", "Ice", "Red", "Green", "Pink", "Cyan" }, function(name)
+	config.accent = PALETTE[name]
+
+	for _, updater in ipairs(accentUpdaters) do
+		updater()
+	end
+
+	for _, tab in ipairs(tabs) do
+		if tab.page.Visible then
+			tab.select()
+		end
+	end
+end)
+addButton(settingsPage, "Unload STICKY HUB", StickyHub.detach)
+
+-- Input handling.
+connect(userInputService.InputBegan, function(input, processed)
+	local bind = input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode or input.UserInputType
+
+	if listening then
+		if bind ~= Enum.UserInputType.MouseButton1 and bind ~= Enum.UserInputType.MouseMovement then
+			listening(bind)
+			listening = nil
+		end
+
+		return
+	end
+
+	if bind == config.aimKey then
+		aiming = true
+	elseif input.KeyCode == config.menuKey and not processed then
+		main.Visible = not main.Visible
+		modal.Modal = main.Visible
+	end
+end)
+
+connect(userInputService.InputEnded, function(input)
+	local bind = input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode or input.UserInputType
+
+	if bind == config.aimKey then
+		aiming = false
+	end
+end)
+
+-- Hook players.
+for _, player in ipairs(playersService:GetPlayers()) do
+	createEsp(player)
+end
+
+connect(playersService.PlayerAdded, createEsp)
+connect(playersService.PlayerRemoving, removeEsp)
+
+connect(runService.RenderStepped, function(deltaTime)
+	fps = math.floor(1 / math.max(deltaTime, 0.001))
+	currentCamera = workspace.CurrentCamera
+	updateEsp()
+	updateAimbot()
+end)
+
+shared.StickyHub = StickyHub
+notify("STICKY HUB loaded")
